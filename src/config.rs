@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static RENDERED_WALLPAPER_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimeUnit {
@@ -399,24 +402,208 @@ pub fn collect_images_from_dir(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-pub fn current_cosmic_wallpaper() -> Option<PathBuf> {
-    let config_dir = dirs::config_dir()?;
-    let all_bg_path = config_dir
-        .join("cosmic")
-        .join("com.system76.CosmicBackground")
-        .join("v1")
-        .join("all");
+/// Atomically writes a COSMIC config key file using a `.atomicwrite*` temp filename in the
+/// same directory, matching `cosmic-config`'s own convention so its inotify watcher ignores
+/// the temporary file and never observes a truncated config file.
+fn atomic_write_cosmic_file(path: &Path, content: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("COSMIC config file path has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    let seq = RENDERED_WALLPAPER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".atomicwrite-cachyos-slideshow-{}-{seq}",
+        std::process::id()
+    );
+    let tmp_path = parent.join(tmp_name);
+    fs::write(&tmp_path, content)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
 
-    let content = fs::read_to_string(&all_bg_path).ok()?;
+/// Extracts the first `Path("...")` value from a RON config or state snippet,
+/// unescaping RON string escapes (`\"` and `\\`).
+pub fn extract_ron_path(content: &str) -> Option<PathBuf> {
     let start = content.find("Path(\"")?;
     let rest = &content[start + 6..];
-    let end = rest.find("\")")?;
-    let p = PathBuf::from(&rest[..end]);
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                } else {
+                    return None;
+                }
+            }
+            '"' => {
+                return Some(PathBuf::from(out));
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+/// Returns whether COSMIC is currently using Dark mode (`true`) or Light mode (`false`),
+/// matching `cosmic-bg`'s `Mode::current()` default of `Dark`.
+pub fn cosmic_is_dark_mode() -> bool {
+    let Some(config_dir) = dirs::config_dir() else {
+        return true;
+    };
+    let mode_path = config_dir
+        .join("cosmic")
+        .join("com.system76.CosmicTheme.Mode")
+        .join("v1")
+        .join("is_dark");
+    match fs::read_to_string(mode_path) {
+        Ok(content) => content.trim() != "false",
+        Err(_) => true,
+    }
+}
+
+/// Detects whether the installed COSMIC desktop uses per-mode background configs
+/// (`com.system76.CosmicBackground.Dark` / `.Light`, introduced in COSMIC 1.12 / `cosmic-bg` 1.12).
+fn cosmic_uses_per_mode_backgrounds() -> bool {
+    if Path::new("/usr/share/cosmic/com.system76.CosmicBackground.Dark").exists()
+        || Path::new("/usr/share/cosmic/com.system76.CosmicBackground.Light").exists()
+    {
+        return true;
+    }
+    if let Some(config_dir) = dirs::config_dir() {
+        let cosmic_dir = config_dir.join("cosmic");
+        if cosmic_dir
+            .join("com.system76.CosmicBackground.Dark")
+            .exists()
+            || cosmic_dir
+                .join("com.system76.CosmicBackground.Light")
+                .exists()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn cosmic_background_mode_dir(is_dark: bool) -> Option<PathBuf> {
+    let config_dir = dirs::config_dir()?;
+    let ns = if is_dark {
+        "com.system76.CosmicBackground.Dark"
+    } else {
+        "com.system76.CosmicBackground.Light"
+    };
+    Some(config_dir.join("cosmic").join(ns).join("v1"))
+}
+
+fn cosmic_background_legacy_dir() -> Option<PathBuf> {
+    Some(
+        dirs::config_dir()?
+            .join("cosmic")
+            .join("com.system76.CosmicBackground")
+            .join("v1"),
+    )
+}
+
+/// Returns the `v1` directory that `cosmic-bg` is actively watching for the current theme mode.
+pub fn active_cosmic_background_dir() -> Option<PathBuf> {
+    if cosmic_uses_per_mode_backgrounds() {
+        cosmic_background_mode_dir(cosmic_is_dark_mode())
+    } else {
+        cosmic_background_legacy_dir()
+    }
+}
+
+/// Returns all COSMIC background `v1` config directories that should stay synchronized
+/// (both Dark and Light modes on COSMIC 1.12+, plus legacy `CosmicBackground` if present).
+fn cosmic_background_sync_dirs() -> Vec<PathBuf> {
+    let mut dirs_out = Vec::new();
+    if cosmic_uses_per_mode_backgrounds() {
+        if let Some(dark) = cosmic_background_mode_dir(true) {
+            dirs_out.push(dark);
+        }
+        if let Some(light) = cosmic_background_mode_dir(false) {
+            dirs_out.push(light);
+        }
+        if let Some(legacy) = cosmic_background_legacy_dir() {
+            if legacy.exists() {
+                dirs_out.push(legacy);
+            }
+        }
+    } else if let Some(legacy) = cosmic_background_legacy_dir() {
+        if legacy.exists() {
+            dirs_out.push(legacy);
+        }
+    }
+    dirs_out
+}
+
+fn read_cosmic_wallpaper_from_dir(dir: &Path) -> Option<PathBuf> {
+    let same_on_all = fs::read_to_string(dir.join("same-on-all"))
+        .map(|s| s.trim() != "false")
+        .unwrap_or(true);
+
+    if !same_on_all {
+        if let Ok(bgs) = fs::read_to_string(dir.join("backgrounds")) {
+            for line in bgs.lines() {
+                let trimmed = line
+                    .trim()
+                    .trim_matches(|c| c == '[' || c == ']' || c == ',')
+                    .trim();
+                if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() > 2 {
+                    let output_name = &trimmed[1..trimmed.len() - 1];
+                    let out_path = dir.join(format!("output.{output_name}"));
+                    if let Ok(content) = fs::read_to_string(out_path) {
+                        if let Some(p) = extract_ron_path(&content) {
+                            if is_supported_image(&p) {
+                                return Some(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let content = fs::read_to_string(dir.join("all")).ok()?;
+    let p = extract_ron_path(&content)?;
     if is_supported_image(&p) {
         Some(p)
     } else {
         None
     }
+}
+
+pub fn current_cosmic_wallpaper() -> Option<PathBuf> {
+    // 1. Check the actively watched COSMIC background config directory (Dark/Light on 1.12+, or legacy)
+    if let Some(active_dir) = active_cosmic_background_dir() {
+        if let Some(p) = read_cosmic_wallpaper_from_dir(&active_dir) {
+            return Some(p);
+        }
+    }
+
+    // 2. Check cosmic-bg's runtime state file (handles directory slideshows & system defaults)
+    if let Some(state_path) = cosmic_bg_state_wallpapers_path() {
+        if let Ok(content) = fs::read_to_string(state_path) {
+            if let Some(p) = extract_ron_path(&content) {
+                if is_supported_image(&p) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    // 3. Fallback to legacy CosmicBackground/v1/all
+    if let Some(legacy_dir) = cosmic_background_legacy_dir() {
+        if let Some(p) = read_cosmic_wallpaper_from_dir(&legacy_dir) {
+            return Some(p);
+        }
+    }
+
+    None
 }
 
 pub fn discover_cosmic_wallpapers() -> Vec<PathBuf> {
@@ -444,9 +631,19 @@ pub fn discover_cosmic_wallpapers() -> Vec<PathBuf> {
         }
     }
 
-    // 2. Check com.system76.CosmicBackground/v1/all
+    // 2. Check active, Dark, Light, and legacy COSMIC background configs
+    let runtime_dir = DaemonState::runtime_dir();
+    let mut candidates = Vec::new();
     if let Some(p) = current_cosmic_wallpaper() {
-        if !p.starts_with(DaemonState::runtime_dir()) && !found.contains(&p) {
+        candidates.push(p);
+    }
+    for dir in cosmic_background_sync_dirs() {
+        if let Some(p) = read_cosmic_wallpaper_from_dir(&dir) {
+            candidates.push(p);
+        }
+    }
+    for p in candidates {
+        if !p.starts_with(&runtime_dir) && !found.contains(&p) {
             found.push(p);
         }
     }
@@ -454,34 +651,96 @@ pub fn discover_cosmic_wallpapers() -> Vec<PathBuf> {
     found
 }
 
-/// Updates COSMIC's background configuration file so COSMIC Settings and lock screen stay synced.
-pub fn sync_cosmic_background_file(image_path: &Path, scaling_mode: ScalingMode) {
-    let Some(config_dir) = dirs::config_dir() else {
-        return;
-    };
-    let all_bg_path = config_dir
-        .join("cosmic")
-        .join("com.system76.CosmicBackground")
-        .join("v1")
-        .join("all");
-
-    if !all_bg_path.parent().map(|p| p.exists()).unwrap_or(false) {
-        return;
-    }
-
+/// Formats a RON `Entry` compatible with `cosmic-bg` (including COSMIC 1.12+).
+/// Sets `transition_duration: 0` and `rotation_frequency: 0` so `cosmic-bg` commits our
+/// chosen wallpaper immediately onto `Layer::Background` without running its own fade or
+/// slideshow rotation underneath our daemon.
+pub fn format_cosmic_background_entry(image_path: &Path, scaling_mode: ScalingMode) -> String {
+    let resolved = fs::canonicalize(image_path).unwrap_or_else(|_| image_path.to_path_buf());
     let cosmic_scaling = match scaling_mode {
         ScalingMode::Zoom => "Zoom",
-        ScalingMode::Fit => "Fit",
+        // Matches WaylandRenderer's letterbox background rgb(14, 16, 22)
+        ScalingMode::Fit => "Fit((0.055, 0.063, 0.086))",
         ScalingMode::Stretch => "Stretch",
     };
 
-    let escaped_path = image_path.to_string_lossy().replace('"', "\\\"");
-    let ron_content = format!(
-        "(\n    output: \"all\",\n    source: Path(\"{}\"),\n    filter_by_theme: true,\n    rotation_frequency: 0,\n    filter_method: Lanczos,\n    scaling_mode: {},\n    sampling_method: Alphanumeric,\n)\n",
+    let escaped_path = resolved
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!(
+        "(\n    output: \"all\",\n    source: Path(\"{}\"),\n    filter_by_theme: false,\n    rotation_frequency: 0,\n    transition_duration: 0,\n    filter_method: Lanczos,\n    scaling_mode: {},\n    sampling_method: Alphanumeric,\n)\n",
         escaped_path, cosmic_scaling
-    );
+    )
+}
 
-    let _ = fs::write(&all_bg_path, ron_content);
+/// Checks whether a COSMIC background `v1` directory already matches our desired entry
+/// and has `same-on-all` enabled.
+fn cosmic_dir_matches_entry(dir: &Path, expected_all_ron: &str) -> bool {
+    let same_on_all_ok = fs::read_to_string(dir.join("same-on-all"))
+        .map(|s| s.trim() == "true")
+        .unwrap_or(false);
+    if !same_on_all_ok {
+        return false;
+    }
+    fs::read_to_string(dir.join("all"))
+        .map(|s| s.trim() == expected_all_ron.trim())
+        .unwrap_or(false)
+}
+
+/// Updates COSMIC's background configuration files (Dark, Light, and legacy) atomically so
+/// `cosmic-bg`, COSMIC Settings, and the lock screen always reflect our daemon's active wallpaper.
+///
+/// Returns `true` if the actively watched COSMIC config directory was modified.
+pub fn sync_cosmic_background_file(image_path: &Path, scaling_mode: ScalingMode) -> bool {
+    let ron_content = format_cosmic_background_entry(image_path, scaling_mode);
+    let active_dir = active_cosmic_background_dir();
+    let mut active_changed = false;
+
+    for dir in cosmic_background_sync_dirs() {
+        let is_active = active_dir.as_deref() == Some(dir.as_path());
+        if fs::create_dir_all(&dir).is_err() {
+            continue;
+        }
+
+        let same_on_all_path = dir.join("same-on-all");
+        let needs_same_on_all = fs::read_to_string(&same_on_all_path)
+            .map(|s| s.trim() != "true")
+            .unwrap_or(true);
+        if needs_same_on_all {
+            if atomic_write_cosmic_file(&same_on_all_path, "true\n").is_ok() && is_active {
+                active_changed = true;
+            }
+        }
+
+        let all_bg_path = dir.join("all");
+        let needs_all_write = fs::read_to_string(&all_bg_path)
+            .map(|s| s.trim() != ron_content.trim())
+            .unwrap_or(true);
+        if needs_all_write {
+            if atomic_write_cosmic_file(&all_bg_path, &ron_content).is_ok() && is_active {
+                active_changed = true;
+            }
+        }
+    }
+
+    active_changed
+}
+
+/// Ensures COSMIC's active background configuration still matches our daemon's chosen wallpaper.
+/// If COSMIC Settings, a Theme Constellation bundle, or another tool overwrote the config while
+/// our daemon is active, immediately re-syncs our wallpaper back to COSMIC.
+///
+/// Returns `true` if a drift was detected and repaired.
+pub fn ensure_cosmic_background_synced(image_path: &Path, scaling_mode: ScalingMode) -> bool {
+    let Some(active_dir) = active_cosmic_background_dir() else {
+        return false;
+    };
+    let expected = format_cosmic_background_entry(image_path, scaling_mode);
+    if cosmic_dir_matches_entry(&active_dir, &expected) {
+        return false;
+    }
+    sync_cosmic_background_file(image_path, scaling_mode)
 }
 
 /// Creates a 256-byte lookup table for brightness adjustments in the range [-100, 100].
@@ -508,17 +767,23 @@ pub fn create_brightness_lut(brightness: i32) -> [u8; 256] {
 }
 
 /// Resolves the file path to give to `cosmic-bg`.
-/// If brightness is 0%, returns the original file path directly with zero extra files.
-/// If brightness is not 0%, renders the adjusted image into a tmpfs RAM file in `$XDG_RUNTIME_DIR`.
-/// No edited image files are saved in the user's permanent directories.
+/// If brightness is 0%, returns the canonical original file path directly with zero extra files.
+/// If brightness is not 0%, renders the adjusted image into a unique tmpfs RAM file in
+/// `$XDG_RUNTIME_DIR` so `cosmic-bg` always sees a fresh path and never skips reload via
+/// `config == self.config` or races with an in-place overwrite.
 pub fn resolve_wallpaper_for_cosmic(original_path: &Path, brightness: i32) -> Result<PathBuf> {
     if brightness == 0 {
-        return Ok(original_path.to_path_buf());
+        return Ok(fs::canonicalize(original_path).unwrap_or_else(|_| original_path.to_path_buf()));
     }
 
     let runtime_dir = DaemonState::runtime_dir().join("cachyos-wallpaper-slideshow");
     fs::create_dir_all(&runtime_dir)?;
-    let rendered_path = runtime_dir.join("rendered_wallpaper.png");
+    let seq = RENDERED_WALLPAPER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rendered_path = runtime_dir.join(format!(
+        "rendered_wallpaper_{}_{}.png",
+        std::process::id(),
+        seq
+    ));
 
     let img = image::open(original_path).with_context(|| {
         format!(
@@ -535,11 +800,37 @@ pub fn resolve_wallpaper_for_cosmic(original_path: &Path, brightness: i32) -> Re
         px[2] = lut[px[2] as usize];
     });
 
-    let tmp_path = runtime_dir.join("rendered_wallpaper.png.tmp");
+    let tmp_path = runtime_dir.join(format!(
+        ".rendered_wallpaper_{}_{}.png.tmp",
+        std::process::id(),
+        seq
+    ));
     rgba.save_with_format(&tmp_path, image::ImageFormat::Png)?;
     fs::rename(&tmp_path, &rendered_path)?;
 
     Ok(rendered_path)
+}
+
+/// Removes stale brightness-adjusted tmpfs files in `$XDG_RUNTIME_DIR` after `cosmic-bg`
+/// has committed `keep_path`.
+pub fn cleanup_old_rendered_wallpapers(keep_path: &Path) {
+    let runtime_dir = DaemonState::runtime_dir().join("cachyos-wallpaper-slideshow");
+    let keep_canon = fs::canonicalize(keep_path).unwrap_or_else(|_| keep_path.to_path_buf());
+    let Ok(entries) = fs::read_dir(&runtime_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("rendered_wallpaper") && name.ends_with(".png") {
+            let p_canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if p_canon != keep_canon {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
 }
 
 /// Returns the path to `cosmic-bg`'s state file (`~/.local/state/cosmic/com.system76.CosmicBackground/v1/wallpapers`),
@@ -564,21 +855,36 @@ pub fn cosmic_bg_state_wallpapers_path() -> Option<PathBuf> {
 pub fn wait_for_cosmic_bg_commit(
     target_path: &Path,
     previous_mtime: Option<SystemTime>,
+    config_changed: bool,
     timeout: Duration,
 ) {
     let Some(state_file) = cosmic_bg_state_wallpapers_path() else {
-        std::thread::sleep(Duration::from_millis(650));
+        if config_changed {
+            std::thread::sleep(Duration::from_millis(650));
+        }
         return;
     };
 
-    let target_str = target_path.to_string_lossy();
+    let canonical_target =
+        fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
+    let target_str = canonical_target.to_string_lossy();
+
+    // If COSMIC config was already identical and state already shows this exact target,
+    // `cosmic-bg` won't rewrite the state file — return immediately.
+    if !config_changed {
+        if let Ok(content) = fs::read_to_string(&state_file) {
+            if content.contains(target_str.as_ref()) {
+                return;
+            }
+        }
+    }
+
     let start = Instant::now();
+    let settle_delay = Duration::from_millis(220);
 
     while start.elapsed() < timeout {
-        let mtime_changed = match (
-            previous_mtime,
-            fs::metadata(&state_file).and_then(|m| m.modified()).ok(),
-        ) {
+        let curr_mtime = fs::metadata(&state_file).and_then(|m| m.modified()).ok();
+        let mtime_changed = match (previous_mtime, curr_mtime) {
             (Some(prev), Some(curr)) => curr > prev,
             _ => true,
         };
@@ -586,10 +892,18 @@ pub fn wait_for_cosmic_bg_commit(
         if mtime_changed {
             if let Ok(content) = fs::read_to_string(&state_file) {
                 if content.contains(target_str.as_ref()) {
-                    // Wait 220ms after cosmic-bg updates its state file so its SHM buffer
-                    // is 100% committed and latched on every output (including USB displays)
-                    // before our Layer::Bottom surface unmaps!
-                    std::thread::sleep(Duration::from_millis(220));
+                    // Ensure at least 220ms have elapsed since cosmic-bg wrote its state file
+                    // so its SHM buffer is 100% committed and latched on every output before
+                    // our Layer::Bottom surface unmaps.
+                    if let Some(modified) = curr_mtime {
+                        if let Ok(since_mod) = modified.elapsed() {
+                            if since_mod < settle_delay {
+                                std::thread::sleep(settle_delay - since_mod);
+                            }
+                            return;
+                        }
+                    }
+                    std::thread::sleep(settle_delay);
                     return;
                 }
             }

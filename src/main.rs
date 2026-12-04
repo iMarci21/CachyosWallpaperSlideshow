@@ -105,10 +105,11 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::config::{
-        create_brightness_lut, format_time_hhmm, OrderMode, SlideshowConfig, TimePeriod, TimeUnit,
-        WallpaperSchedule,
+        create_brightness_lut, extract_ron_path, format_cosmic_background_entry, format_time_hhmm,
+        OrderMode, ScalingMode, SlideshowConfig, TimePeriod, TimeUnit, WallpaperSchedule,
     };
     use crate::wayland::blend_xrgb8888;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn test_interval_and_randomization_bounds() {
@@ -252,5 +253,29 @@ mod tests {
         assert_eq!(parsed.night_start_minutes, 20 * 60);
         assert_eq!(parsed.wallpapers[0].schedule, WallpaperSchedule::Always);
         assert_eq!(parsed.wallpapers[0].brightness, -20);
+    }
+
+    #[test]
+    fn test_cosmic_1_12_ron_format_and_path_extraction() {
+        let p = Path::new("/tmp/my \"quoted\" \\ wall.png");
+        let ron_zoom = format_cosmic_background_entry(p, ScalingMode::Zoom);
+        assert!(ron_zoom.contains("transition_duration: 0,"));
+        assert!(ron_zoom.contains("rotation_frequency: 0,"));
+        assert!(ron_zoom.contains("filter_by_theme: false,"));
+        assert!(ron_zoom.contains("scaling_mode: Zoom,"));
+        assert_eq!(extract_ron_path(&ron_zoom), Some(PathBuf::from(p)));
+
+        let ron_fit = format_cosmic_background_entry(Path::new("/tmp/a.jpg"), ScalingMode::Fit);
+        assert!(ron_fit.contains("scaling_mode: Fit((0.055, 0.063, 0.086)),"));
+        assert_eq!(
+            extract_ron_path(&ron_fit),
+            Some(PathBuf::from("/tmp/a.jpg"))
+        );
+
+        let state_ron = "[\n    (\"eDP-1\", Path(\"/home/user/wp.png\")),\n]";
+        assert_eq!(
+            extract_ron_path(state_ron),
+            Some(PathBuf::from("/home/user/wp.png"))
+        );
     }
 }

@@ -169,7 +169,8 @@ impl OutputSurface {
         if self.width == 0 || self.height == 0 {
             return;
         }
-        self.from_buffer = from_wp.scale_to_xrgb8888(self.width, self.height, mode, from_brightness);
+        self.from_buffer =
+            from_wp.scale_to_xrgb8888(self.width, self.height, mode, from_brightness);
         self.to_buffer = to_wp.scale_to_xrgb8888(self.width, self.height, mode, to_brightness);
     }
 
@@ -392,7 +393,13 @@ impl LayerShellHandler for WaylandLayerState {
                 surf.height = new_h;
                 surf.configured = true;
                 if let (Some(f_wp), Some(t_wp)) = (from_wp, to_wp) {
-                    surf.prepare_buffers(f_wp, self.from_brightness, t_wp, self.to_brightness, mode);
+                    surf.prepare_buffers(
+                        f_wp,
+                        self.from_brightness,
+                        t_wp,
+                        self.to_brightness,
+                        mode,
+                    );
                     let _ = surf.draw_frame(0.0);
                 }
                 break;
@@ -500,7 +507,7 @@ impl WaylandRenderer {
         let Some(prev_wp) = self.state.from_wallpaper.clone() else {
             // No previous image to crossfade from; hand directly to cosmic-bg
             if sync_cosmic {
-                sync_cosmic_background_file(target_path, scaling_mode);
+                let _ = sync_cosmic_background_file(target_path, scaling_mode);
             }
             self.state.from_wallpaper = Some(wallpaper);
             self.state.from_brightness = brightness;
@@ -509,7 +516,7 @@ impl WaylandRenderer {
 
         if fade_duration_secs <= 0.05 {
             if sync_cosmic {
-                sync_cosmic_background_file(target_path, scaling_mode);
+                let _ = sync_cosmic_background_file(target_path, scaling_mode);
             }
             self.state.from_wallpaper = Some(wallpaper);
             self.state.from_brightness = brightness;
@@ -535,9 +542,11 @@ impl WaylandRenderer {
             .and_then(|p| fs::metadata(p).ok())
             .and_then(|m| m.modified().ok());
 
-        if sync_cosmic {
-            sync_cosmic_background_file(target_path, scaling_mode);
-        }
+        let cosmic_config_changed = if sync_cosmic {
+            sync_cosmic_background_file(target_path, scaling_mode)
+        } else {
+            false
+        };
 
         // 3. Animate smoothstep crossfade at 60 FPS for the full requested duration (e.g. 2.5s)
         let duration = Duration::from_secs_f32(fade_duration_secs.clamp(0.5, 10.0));
@@ -573,7 +582,12 @@ impl WaylandRenderer {
         //    decoding underneath on `Layer::Background`. Hold our 100% `Layer::Bottom` frame
         //    until `cosmic-bg` has finished updating its state file and settled!
         if sync_cosmic {
-            wait_for_cosmic_bg_commit(target_path, prev_state_mtime, Duration::from_millis(3000));
+            wait_for_cosmic_bg_commit(
+                target_path,
+                prev_state_mtime,
+                cosmic_config_changed,
+                Duration::from_millis(3000),
+            );
         }
 
         // 6. Destroy our temporary `Layer::Bottom` surfaces so `cosmic-bg` owns the static background alone

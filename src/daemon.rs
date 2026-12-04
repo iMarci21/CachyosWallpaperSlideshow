@@ -1,6 +1,7 @@
 use crate::config::{
-    current_cosmic_wallpaper, now_unix_ms, resolve_wallpaper_for_cosmic,
-    sync_cosmic_background_file, DaemonState, IpcCommand, OrderMode, SlideshowConfig, TimePeriod,
+    cleanup_old_rendered_wallpapers, current_cosmic_wallpaper, ensure_cosmic_background_synced,
+    now_unix_ms, resolve_wallpaper_for_cosmic, sync_cosmic_background_file, DaemonState,
+    IpcCommand, OrderMode, SlideshowConfig, TimePeriod,
 };
 use crate::wayland::{DecodedWallpaper, WaylandRenderer};
 use anyhow::{Context, Result};
@@ -273,7 +274,7 @@ fn apply_wallpaper(
     path: &Path,
     config: &SlideshowConfig,
     fade_secs: f32,
-) {
+) -> PathBuf {
     let brightness = config.wallpaper_brightness(path);
     let cosmic_path = match resolve_wallpaper_for_cosmic(path, brightness) {
         Ok(p) => p,
@@ -296,7 +297,7 @@ fn apply_wallpaper(
                 ) {
                     eprintln!("Wayland transition error: {err:#}");
                     if config.sync_cosmic_config {
-                        sync_cosmic_background_file(&cosmic_path, config.scaling_mode);
+                        let _ = sync_cosmic_background_file(&cosmic_path, config.scaling_mode);
                     }
                 }
             }
@@ -305,8 +306,11 @@ fn apply_wallpaper(
             }
         }
     } else if config.sync_cosmic_config {
-        sync_cosmic_background_file(&cosmic_path, config.scaling_mode);
+        let _ = sync_cosmic_background_file(&cosmic_path, config.scaling_mode);
     }
+
+    cleanup_old_rendered_wallpapers(&cosmic_path);
+    cosmic_path
 }
 
 pub fn run_daemon() -> Result<()> {
@@ -368,6 +372,7 @@ pub fn run_daemon() -> Result<()> {
     };
 
     let mut last_applied_brightness = initial_brightness;
+    let mut active_cosmic_path: Option<PathBuf> = None;
 
     // Perform initial wallpaper setup if not paused (or if no existing wallpaper was set)
     if !config.paused || existing_cosmic_wp.is_none() {
@@ -378,7 +383,12 @@ pub fn run_daemon() -> Result<()> {
             state.save();
 
             last_applied_brightness = config.wallpaper_brightness(&first_wp);
-            apply_wallpaper(&mut renderer, &first_wp, &config, config.fade_duration_secs);
+            active_cosmic_path = Some(apply_wallpaper(
+                &mut renderer,
+                &first_wp,
+                &config,
+                config.fade_duration_secs,
+            ));
             state.transitioning = false;
         }
     } else if let Some(existing) = existing_cosmic_wp {
@@ -430,6 +440,21 @@ pub fn run_daemon() -> Result<()> {
                                 .ok();
                             state.paused = config.paused;
                             if !config.paused {
+                                // Ensure our daemon owns the active wallpaper as soon as resumed
+                                if active_cosmic_path.is_none() {
+                                    if let Some(curr) = state.current_wallpaper.clone() {
+                                        if curr.is_file() {
+                                            last_applied_brightness =
+                                                config.wallpaper_brightness(&curr);
+                                            active_cosmic_path = Some(apply_wallpaper(
+                                                &mut renderer,
+                                                &curr,
+                                                &config,
+                                                0.0,
+                                            ));
+                                        }
+                                    }
+                                }
                                 cycle_start = Instant::now();
                                 current_target_duration = config.sample_next_duration();
                                 state.cycle_started_unix_ms = now_unix_ms();
@@ -446,12 +471,12 @@ pub fn run_daemon() -> Result<()> {
                                 state.save();
 
                                 last_applied_brightness = config.wallpaper_brightness(&next_wp);
-                                apply_wallpaper(
+                                active_cosmic_path = Some(apply_wallpaper(
                                     &mut renderer,
                                     &next_wp,
                                     &config,
                                     config.fade_duration_secs,
-                                );
+                                ));
 
                                 state.transitioning = false;
                                 cycle_start = Instant::now();
@@ -470,12 +495,12 @@ pub fn run_daemon() -> Result<()> {
                                 state.save();
 
                                 last_applied_brightness = config.wallpaper_brightness(&prev_wp);
-                                apply_wallpaper(
+                                active_cosmic_path = Some(apply_wallpaper(
                                     &mut renderer,
                                     &prev_wp,
                                     &config,
                                     config.fade_duration_secs,
-                                );
+                                ));
 
                                 state.transitioning = false;
                                 cycle_start = Instant::now();
@@ -495,12 +520,12 @@ pub fn run_daemon() -> Result<()> {
                                 state.save();
 
                                 last_applied_brightness = config.wallpaper_brightness(&target_path);
-                                apply_wallpaper(
+                                active_cosmic_path = Some(apply_wallpaper(
                                     &mut renderer,
                                     &target_path,
                                     &config,
                                     config.fade_duration_secs,
-                                );
+                                ));
 
                                 state.transitioning = false;
                                 cycle_start = Instant::now();
@@ -560,7 +585,12 @@ pub fn run_daemon() -> Result<()> {
                     state.save();
 
                     last_applied_brightness = config.wallpaper_brightness(&next_wp);
-                    apply_wallpaper(&mut renderer, &next_wp, &config, config.fade_duration_secs);
+                    active_cosmic_path = Some(apply_wallpaper(
+                        &mut renderer,
+                        &next_wp,
+                        &config,
+                        config.fade_duration_secs,
+                    ));
                     state.transitioning = false;
                 }
                 cycle_start = Instant::now();
@@ -569,7 +599,7 @@ pub fn run_daemon() -> Result<()> {
                 state.cycle_duration_ms = current_target_duration.as_millis() as u64;
             } else if brightness_changed || scaling_changed {
                 if let Some(curr) = state.current_wallpaper.clone() {
-                    apply_wallpaper(&mut renderer, &curr, &config, 0.4);
+                    active_cosmic_path = Some(apply_wallpaper(&mut renderer, &curr, &config, 0.5));
                     last_applied_brightness = curr_brightness;
                 }
             }
@@ -583,7 +613,10 @@ pub fn run_daemon() -> Result<()> {
             state.save();
         }
 
-        // Check every second if local clock crossed between Day and Night
+        // Check every second:
+        // 1. Whether local clock crossed between Day and Night
+        // 2. Whether COSMIC's active background config drifted (e.g. theme bundle switch or
+        //    COSMIC Settings overwrite) while our daemon is active, and re-assert our wallpaper.
         if last_period_check.elapsed() >= Duration::from_secs(1) {
             last_period_check = Instant::now();
             let now_period = config.current_time_period();
@@ -609,12 +642,12 @@ pub fn run_daemon() -> Result<()> {
                         state.save();
 
                         last_applied_brightness = config.wallpaper_brightness(&next_wp);
-                        apply_wallpaper(
+                        active_cosmic_path = Some(apply_wallpaper(
                             &mut renderer,
                             &next_wp,
                             &config,
                             config.fade_duration_secs,
-                        );
+                        ));
                         state.transitioning = false;
                     }
                     cycle_start = Instant::now();
@@ -623,6 +656,30 @@ pub fn run_daemon() -> Result<()> {
                     state.cycle_duration_ms = current_target_duration.as_millis() as u64;
                 }
                 state.save();
+            }
+
+            // Re-assert ownership of COSMIC's active background config if anything external overwrote it
+            if config.sync_cosmic_config {
+                if let Some(expected_path) = active_cosmic_path.clone() {
+                    let target_path = if expected_path.is_file() {
+                        expected_path
+                    } else if let Some(curr) = state.current_wallpaper.as_deref() {
+                        let b = config.wallpaper_brightness(curr);
+                        match resolve_wallpaper_for_cosmic(curr, b) {
+                            Ok(rebuilt) => {
+                                active_cosmic_path = Some(rebuilt.clone());
+                                rebuilt
+                            }
+                            Err(_) => expected_path,
+                        }
+                    } else {
+                        expected_path
+                    };
+
+                    if target_path.is_file() {
+                        let _ = ensure_cosmic_background_synced(&target_path, config.scaling_mode);
+                    }
+                }
             }
         }
 
@@ -638,7 +695,12 @@ pub fn run_daemon() -> Result<()> {
                 state.save();
 
                 last_applied_brightness = config.wallpaper_brightness(&next_wp);
-                apply_wallpaper(&mut renderer, &next_wp, &config, config.fade_duration_secs);
+                active_cosmic_path = Some(apply_wallpaper(
+                    &mut renderer,
+                    &next_wp,
+                    &config,
+                    config.fade_duration_secs,
+                ));
                 state.transitioning = false;
             }
             cycle_start = Instant::now();
