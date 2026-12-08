@@ -106,9 +106,13 @@ fn main() -> Result<()> {
 mod tests {
     use crate::config::{
         create_brightness_lut, extract_ron_path, format_cosmic_background_entry, format_time_hhmm,
-        OrderMode, ScalingMode, SlideshowConfig, TimePeriod, TimeUnit, WallpaperSchedule,
+        FadeStyle, OrderMode, ScalingMode, SlideshowConfig, TimePeriod, TimeUnit, WallpaperSchedule,
     };
-    use crate::wayland::blend_xrgb8888;
+    use crate::wayland::{
+        alpha_multiplier, blend_center_expand_xrgb8888, blend_xrgb8888, smootherstep,
+        DecodedWallpaper,
+    };
+    use image::{DynamicImage, Rgb, RgbImage};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -120,6 +124,7 @@ mod tests {
             randomize_interval: true,
             jitter_value: 1.5,
             order_mode: OrderMode::Shuffle,
+            fade_style: FadeStyle::Crossfade,
             fade_duration_secs: 1.5,
             scaling_mode: crate::config::ScalingMode::Zoom,
             paused: false,
@@ -157,6 +162,108 @@ mod tests {
 
         blend_xrgb8888(&from, &to, &mut dst, 0.5);
         assert_eq!(dst, vec![100u8, 100u8, 100u8, 255u8]);
+    }
+
+    #[test]
+    fn test_center_expand_radial_blending() {
+        let w = 200u32;
+        let h = 100u32;
+        let pixels = (w * h) as usize;
+        let mut from = vec![0u8; pixels * 4];
+        let mut to = vec![0u8; pixels * 4];
+        for px in from.chunks_exact_mut(4) {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+            px[3] = 255;
+        }
+        for px in to.chunks_exact_mut(4) {
+            px[0] = 200;
+            px[1] = 100;
+            px[2] = 50;
+            px[3] = 255;
+        }
+        let mut dst = vec![0u8; pixels * 4];
+
+        // progress = 0.0 -> 100% from
+        blend_center_expand_xrgb8888(&from, &to, &mut dst, w, h, 0.0);
+        assert_eq!(dst, from);
+
+        // progress = 1.0 -> 100% to (including all 4 corners)
+        blend_center_expand_xrgb8888(&from, &to, &mut dst, w, h, 1.0);
+        assert_eq!(dst, to);
+
+        // Intermediate progress = 0.35: center is strongly revealed while corners are still untouched
+        blend_center_expand_xrgb8888(&from, &to, &mut dst, w, h, 0.35);
+        let idx = |x: u32, y: u32| ((y * w + x) as usize) * 4;
+        let center_b = dst[idx(w / 2, h / 2)];
+        let mid_b = dst[idx(w / 2 + 25, h / 2)];
+        let corner_b = dst[idx(0, 0)];
+        assert!(center_b > 150, "center should fade in first (got {center_b})");
+        assert!(center_b >= mid_b, "radial fade must be monotonic from center outward");
+        assert!(mid_b >= corner_b, "mid-radius must lead corner");
+        assert_eq!(corner_b, 0, "corner must still be old image at progress 0.35");
+
+        // Late progress = 0.85: center is 100% new image, corners are partially faded in
+        blend_center_expand_xrgb8888(&from, &to, &mut dst, w, h, 0.85);
+        assert_eq!(dst[idx(w / 2, h / 2)], 200);
+        assert!(dst[idx(0, 0)] > 0 && dst[idx(0, 0)] < 200);
+    }
+
+    #[test]
+    fn test_smootherstep_and_alpha_multiplier() {
+        assert_eq!(smootherstep(-0.5), 0.0);
+        assert_eq!(smootherstep(0.0), 0.0);
+        assert!((smootherstep(0.5) - 0.5).abs() < 1e-6);
+        assert_eq!(smootherstep(1.0), 1.0);
+        assert_eq!(smootherstep(1.5), 1.0);
+
+        // Strictly monotonic on [0, 1]
+        let mut prev = 0.0f32;
+        for i in 1..=100 {
+            let cur = smootherstep(i as f32 / 100.0);
+            assert!(cur >= prev);
+            prev = cur;
+        }
+
+        assert_eq!(alpha_multiplier(0.0), 0);
+        assert_eq!(alpha_multiplier(1.0), u32::MAX);
+        let half = alpha_multiplier(0.5);
+        assert!((half as i64 - (u32::MAX as i64 / 2)).abs() <= 2);
+    }
+
+    #[test]
+    fn test_decoded_wallpaper_downscale_and_xrgb_scaling() {
+        // 1. Oversized 800x400 image capped for 200x100 display -> exact 4x box-area downscale to 200x100
+        let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(800, 400, Rgb([40, 120, 200])));
+        let decoded = DecodedWallpaper::from_dynamic_image(img, 200, 100);
+        assert_eq!((decoded.width, decoded.height), (200, 100));
+
+        // 1:1 fast path for Zoom on matching dimensions -> XRGB8888 [B, G, R, 255]
+        let xrgb_1to1 = decoded.scale_to_xrgb8888(200, 100, ScalingMode::Zoom, 0);
+        assert_eq!(xrgb_1to1.len(), 200 * 100 * 4);
+        assert_eq!(&xrgb_1to1[0..4], &[200, 120, 40, 255]);
+
+        // Brightness -100% turns image black while preserving X channel = 255
+        let xrgb_black = decoded.scale_to_xrgb8888(200, 100, ScalingMode::Stretch, -100);
+        assert_eq!(&xrgb_black[0..4], &[0, 0, 0, 255]);
+
+        // Fit mode of 200x100 (2:1) into 200x200 (1:1) -> top/bottom letterbox [22, 16, 14, 255]
+        let xrgb_fit = decoded.scale_to_xrgb8888(200, 200, ScalingMode::Fit, 0);
+        assert_eq!(xrgb_fit.len(), 200 * 200 * 4);
+        assert_eq!(&xrgb_fit[0..4], &[22, 16, 14, 255]); // top letterbox bar
+        let mid_idx = (100 * 200 + 100) * 4;
+        assert_eq!(&xrgb_fit[mid_idx..mid_idx + 4], &[200, 120, 40, 255]); // centered image
+
+        // >2x box-area downscale path inside scale_to_xrgb8888 (200x100 -> 50x25)
+        let xrgb_down = decoded.scale_to_xrgb8888(50, 25, ScalingMode::Zoom, 0);
+        assert_eq!(xrgb_down.len(), 50 * 25 * 4);
+        assert_eq!(&xrgb_down[0..4], &[200, 120, 40, 255]);
+
+        // Bilinear path inside scale_to_xrgb8888 (200x100 -> 150x75)
+        let xrgb_bilin = decoded.scale_to_xrgb8888(150, 75, ScalingMode::Stretch, 0);
+        assert_eq!(xrgb_bilin.len(), 150 * 75 * 4);
+        assert_eq!(&xrgb_bilin[0..4], &[200, 120, 40, 255]);
     }
 
     #[test]
@@ -253,6 +360,7 @@ mod tests {
         assert_eq!(parsed.night_start_minutes, 20 * 60);
         assert_eq!(parsed.wallpapers[0].schedule, WallpaperSchedule::Always);
         assert_eq!(parsed.wallpapers[0].brightness, -20);
+        assert_eq!(parsed.fade_style, FadeStyle::Crossfade);
     }
 
     #[test]

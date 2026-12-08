@@ -1,9 +1,12 @@
 use anyhow::{Context, Result};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ColorType, ImageEncoder};
 use rand::Rng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -70,6 +73,22 @@ impl OrderMode {
         match self {
             OrderMode::Shuffle => "Shuffle (Random)",
             OrderMode::Sequential => "Sequential",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FadeStyle {
+    #[default]
+    Crossfade,
+    CenterExpand,
+}
+
+impl FadeStyle {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FadeStyle::Crossfade => "Smooth Crossfade (Full Screen)",
+            FadeStyle::CenterExpand => "Center Expand (Radial Fade)",
         }
     }
 }
@@ -158,6 +177,7 @@ pub struct SlideshowConfig {
     pub randomize_interval: bool,
     pub jitter_value: f64,
     pub order_mode: OrderMode,
+    pub fade_style: FadeStyle,
     pub fade_duration_secs: f32,
     pub scaling_mode: ScalingMode,
     pub paused: bool,
@@ -186,6 +206,7 @@ impl Default for SlideshowConfig {
             randomize_interval: true,
             jitter_value: 1.0,
             order_mode: OrderMode::Shuffle,
+            fade_style: FadeStyle::Crossfade,
             fade_duration_secs: 2.5,
             scaling_mode: ScalingMode::Zoom,
             paused: false,
@@ -766,6 +787,51 @@ pub fn create_brightness_lut(brightness: i32) -> [u8; 256] {
     lut
 }
 
+/// Writes an already-decoded, display-capped RGB8 image with brightness LUT applied into a
+/// unique tmpfs PNG in `$XDG_RUNTIME_DIR` using fast PNG encoding (~20–40ms instead of seconds).
+pub fn write_brightness_adjusted_rgb_for_cosmic(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    brightness: i32,
+) -> Result<PathBuf> {
+    let runtime_dir = DaemonState::runtime_dir().join("cachyos-wallpaper-slideshow");
+    fs::create_dir_all(&runtime_dir)?;
+    let seq = RENDERED_WALLPAPER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rendered_path = runtime_dir.join(format!(
+        "rendered_wallpaper_{}_{}.png",
+        std::process::id(),
+        seq
+    ));
+
+    let lut = create_brightness_lut(brightness);
+    let mut adjusted = vec![0u8; rgb.len()];
+    adjusted
+        .par_chunks_exact_mut(3)
+        .zip(rgb.par_chunks_exact(3))
+        .for_each(|(dst, src)| {
+            dst[0] = lut[src[0] as usize];
+            dst[1] = lut[src[1] as usize];
+            dst[2] = lut[src[2] as usize];
+        });
+
+    let tmp_path = runtime_dir.join(format!(
+        ".rendered_wallpaper_{}_{}.png.tmp",
+        std::process::id(),
+        seq
+    ));
+    {
+        let file = fs::File::create(&tmp_path)?;
+        let writer = BufWriter::with_capacity(256 * 1024, file);
+        let encoder =
+            PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::NoFilter);
+        encoder.write_image(&adjusted, width, height, ColorType::Rgb8.into())?;
+    }
+    fs::rename(&tmp_path, &rendered_path)?;
+
+    Ok(rendered_path)
+}
+
 /// Resolves the file path to give to `cosmic-bg`.
 /// If brightness is 0%, returns the canonical original file path directly with zero extra files.
 /// If brightness is not 0%, renders the adjusted image into a unique tmpfs RAM file in
@@ -776,39 +842,15 @@ pub fn resolve_wallpaper_for_cosmic(original_path: &Path, brightness: i32) -> Re
         return Ok(fs::canonicalize(original_path).unwrap_or_else(|_| original_path.to_path_buf()));
     }
 
-    let runtime_dir = DaemonState::runtime_dir().join("cachyos-wallpaper-slideshow");
-    fs::create_dir_all(&runtime_dir)?;
-    let seq = RENDERED_WALLPAPER_SEQ.fetch_add(1, Ordering::Relaxed);
-    let rendered_path = runtime_dir.join(format!(
-        "rendered_wallpaper_{}_{}.png",
-        std::process::id(),
-        seq
-    ));
-
     let img = image::open(original_path).with_context(|| {
         format!(
             "Failed to open image for brightness adjustment: {}",
             original_path.display()
         )
     })?;
-
-    let lut = create_brightness_lut(brightness);
-    let mut rgba = img.to_rgba8();
-    rgba.par_chunks_exact_mut(4).for_each(|px| {
-        px[0] = lut[px[0] as usize];
-        px[1] = lut[px[1] as usize];
-        px[2] = lut[px[2] as usize];
-    });
-
-    let tmp_path = runtime_dir.join(format!(
-        ".rendered_wallpaper_{}_{}.png.tmp",
-        std::process::id(),
-        seq
-    ));
-    rgba.save_with_format(&tmp_path, image::ImageFormat::Png)?;
-    fs::rename(&tmp_path, &rendered_path)?;
-
-    Ok(rendered_path)
+    let rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    write_brightness_adjusted_rgb_for_cosmic(rgb.as_raw(), w, h, brightness)
 }
 
 /// Removes stale brightness-adjusted tmpfs files in `$XDG_RUNTIME_DIR` after `cosmic-bg`

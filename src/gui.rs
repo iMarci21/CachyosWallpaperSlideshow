@@ -1,6 +1,6 @@
 use crate::config::{
     collect_images_from_dir, format_duration_human, format_time_hhmm, is_supported_image,
-    local_time_minutes, DaemonState, IpcCommand, OrderMode, ScalingMode, SlideshowConfig,
+    local_time_minutes, DaemonState, FadeStyle, IpcCommand, OrderMode, ScalingMode, SlideshowConfig,
     TimePeriod, TimeUnit, WallpaperSchedule,
 };
 use crate::daemon::{
@@ -970,6 +970,25 @@ impl SlideshowApp {
                             }
                         }
                     });
+
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Fade Style:").strong());
+                    egui::ComboBox::from_id_salt("fade_style_combo")
+                        .selected_text(self.config.fade_style.as_str())
+                        .show_ui(ui, |ui| {
+                            for style in [FadeStyle::Crossfade, FadeStyle::CenterExpand] {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.config.fade_style,
+                                        style,
+                                        style.as_str(),
+                                    )
+                                    .changed()
+                                {
+                                    self.maybe_auto_save();
+                                }
+                            }
+                        });
 
                     ui.add_space(8.0);
                     ui.label(RichText::new("Smooth Crossfade Duration:").strong());

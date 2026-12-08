@@ -11,7 +11,163 @@ use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+struct PreloadShared {
+    /// Small MRU cache (newest at the back, capped at 3 entries ~40–60 MB total).
+    cache: Vec<(PathBuf, (u32, u32), DecodedWallpaper)>,
+    in_flight: Option<(PathBuf, (u32, u32))>,
+    queued: Option<(PathBuf, (u32, u32))>,
+    shutdown: bool,
+}
+
+/// Asynchronous background wallpaper pre-decoder & small MRU cache so `planned_next`
+/// and recent wallpapers start crossfading in ~0 ms instead of blocking on disk decode.
+struct WallpaperPreloader {
+    shared: Arc<(Mutex<PreloadShared>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl WallpaperPreloader {
+    fn new() -> Self {
+        let shared = Arc::new((
+            Mutex::new(PreloadShared {
+                cache: Vec::new(),
+                in_flight: None,
+                queued: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+
+        let shared_bg = Arc::clone(&shared);
+        let worker = std::thread::spawn(move || {
+            let (lock, cvar) = &*shared_bg;
+            loop {
+                let job = {
+                    let mut guard = lock.lock().unwrap();
+                    while guard.queued.is_none() && !guard.shutdown {
+                        guard = cvar.wait(guard).unwrap();
+                    }
+                    if guard.shutdown {
+                        break;
+                    }
+                    let Some((path, dims)) = guard.queued.take() else {
+                        continue;
+                    };
+                    if guard.cache.iter().any(|(p, d, _)| p == &path && *d == dims) {
+                        continue;
+                    }
+                    guard.in_flight = Some((path.clone(), dims));
+                    (path, dims)
+                };
+
+                let decoded = DecodedWallpaper::load_for_max_dims(&job.0, job.1 .0, job.1 .1).ok();
+
+                let mut guard = lock.lock().unwrap();
+                guard.in_flight = None;
+                if let Some(wp) = decoded {
+                    Self::insert_cache_locked(&mut guard.cache, job.0, job.1, wp);
+                }
+                cvar.notify_all();
+            }
+        });
+
+        Self {
+            shared,
+            worker: Some(worker),
+        }
+    }
+
+    fn insert_cache_locked(
+        cache: &mut Vec<(PathBuf, (u32, u32), DecodedWallpaper)>,
+        path: PathBuf,
+        dims: (u32, u32),
+        wp: DecodedWallpaper,
+    ) {
+        if let Some(pos) = cache.iter().position(|(p, _, _)| p == &path) {
+            cache.remove(pos);
+        }
+        cache.push((path, dims, wp));
+        while cache.len() > 3 {
+            cache.remove(0);
+        }
+    }
+
+    fn prefetch(&self, path: Option<&Path>, dims: (u32, u32)) {
+        let Some(path) = path else {
+            return;
+        };
+        if !path.is_file() {
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().unwrap();
+        if guard.cache.iter().any(|(p, d, _)| p == path && *d == dims) {
+            return;
+        }
+        if guard
+            .in_flight
+            .as_ref()
+            .map(|(p, d)| p == path && *d == dims)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        guard.queued = Some((path.to_path_buf(), dims));
+        cvar.notify_all();
+    }
+
+    fn get_or_load(&self, path: &Path, dims: (u32, u32)) -> Result<DecodedWallpaper> {
+        let (lock, cvar) = &*self.shared;
+        {
+            let mut guard = lock.lock().unwrap();
+            // Wait if the background worker is already decoding this exact file
+            while guard
+                .in_flight
+                .as_ref()
+                .map(|(p, d)| p == path && *d == dims)
+                .unwrap_or(false)
+            {
+                guard = cvar.wait(guard).unwrap();
+            }
+            if let Some(pos) = guard
+                .cache
+                .iter()
+                .position(|(p, d, _)| p == path && *d == dims)
+            {
+                let entry = guard.cache.remove(pos);
+                let wp = entry.2.clone();
+                guard.cache.push(entry);
+                return Ok(wp);
+            }
+        }
+
+        let wp = DecodedWallpaper::load_for_max_dims(path, dims.0, dims.1)?;
+        {
+            let mut guard = lock.lock().unwrap();
+            Self::insert_cache_locked(&mut guard.cache, path.to_path_buf(), dims, wp.clone());
+        }
+        Ok(wp)
+    }
+}
+
+impl Drop for WallpaperPreloader {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        {
+            let mut guard = lock.lock().unwrap();
+            guard.shutdown = true;
+            guard.queued = None;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 struct RotationPlaylist {
     enabled: Vec<PathBuf>,
@@ -103,6 +259,20 @@ impl RotationPlaylist {
                 }
             }
             OrderMode::Shuffle => {
+                // If the top of the existing bag equals `current` (e.g. after Prev/SetWallpaper),
+                // swap with another item or refill so we never repeat the same wallpaper back-to-back.
+                if self.shuffle_bag.last() == self.current.as_ref() {
+                    if let Some(other_idx) = self
+                        .shuffle_bag
+                        .iter()
+                        .position(|p| Some(p) != self.current.as_ref())
+                    {
+                        let last_idx = self.shuffle_bag.len() - 1;
+                        self.shuffle_bag.swap(other_idx, last_idx);
+                    } else {
+                        self.shuffle_bag.clear();
+                    }
+                }
                 if self.shuffle_bag.is_empty() {
                     let mut bag = self.enabled.clone();
                     let mut rng = rand::thread_rng();
@@ -271,46 +441,59 @@ pub fn set_systemd_autostart(enable: bool) -> Result<()> {
 
 fn apply_wallpaper(
     renderer: &mut Option<WaylandRenderer>,
+    preloader: &WallpaperPreloader,
     path: &Path,
     config: &SlideshowConfig,
     fade_secs: f32,
 ) -> PathBuf {
     let brightness = config.wallpaper_brightness(path);
-    let cosmic_path = match resolve_wallpaper_for_cosmic(path, brightness) {
-        Ok(p) => p,
-        Err(err) => {
-            eprintln!("Failed to resolve wallpaper for cosmic: {err:#}");
-            path.to_path_buf()
-        }
-    };
 
-    if let Some(wl) = renderer.as_mut() {
-        match DecodedWallpaper::load(path) {
-            Ok(decoded) => {
-                if let Err(err) = wl.transition_to(
-                    &cosmic_path,
-                    decoded,
-                    brightness,
-                    config.scaling_mode,
-                    fade_secs,
-                    config.sync_cosmic_config,
-                ) {
+    let cosmic_path = if let Some(wl) = renderer.as_mut() {
+        let max_dims = wl.max_output_dims();
+        match preloader.get_or_load(path, max_dims) {
+            Ok(decoded) => match wl.transition_to(
+                path,
+                decoded,
+                brightness,
+                config.scaling_mode,
+                config.fade_style,
+                fade_secs,
+                config.sync_cosmic_config,
+            ) {
+                Ok(resolved) => resolved,
+                Err(err) => {
                     eprintln!("Wayland transition error: {err:#}");
+                    let fallback = resolve_wallpaper_for_cosmic(path, brightness)
+                        .unwrap_or_else(|_| path.to_path_buf());
                     if config.sync_cosmic_config {
-                        let _ = sync_cosmic_background_file(&cosmic_path, config.scaling_mode);
+                        let _ = sync_cosmic_background_file(&fallback, config.scaling_mode);
                     }
+                    fallback
                 }
-            }
+            },
             Err(err) => {
                 eprintln!("Failed to decode image {}: {err:#}", path.display());
+                path.to_path_buf()
             }
         }
-    } else if config.sync_cosmic_config {
-        let _ = sync_cosmic_background_file(&cosmic_path, config.scaling_mode);
-    }
+    } else {
+        let fallback =
+            resolve_wallpaper_for_cosmic(path, brightness).unwrap_or_else(|_| path.to_path_buf());
+        if config.sync_cosmic_config {
+            let _ = sync_cosmic_background_file(&fallback, config.scaling_mode);
+        }
+        fallback
+    };
 
     cleanup_old_rendered_wallpapers(&cosmic_path);
     cosmic_path
+}
+
+fn renderer_max_dims(renderer: &Option<WaylandRenderer>) -> (u32, u32) {
+    renderer
+        .as_ref()
+        .map(|wl| wl.max_output_dims())
+        .unwrap_or((3840, 2160))
 }
 
 pub fn run_daemon() -> Result<()> {
@@ -349,12 +532,12 @@ pub fn run_daemon() -> Result<()> {
         }
     };
 
-    let backend_info = if renderer.is_some() {
-        "Transient Crossfade + COSMIC Hand-off (Zero Idle Overlay)".to_string()
-    } else {
-        "COSMIC Config Sync".to_string()
-    };
+    let backend_info = renderer
+        .as_ref()
+        .map(|r| r.backend_info())
+        .unwrap_or_else(|| "COSMIC Config Sync".to_string());
 
+    let preloader = WallpaperPreloader::new();
     let mut playlist = RotationPlaylist::new(&config, active_period);
     let mut state = DaemonState {
         pid: std::process::id(),
@@ -385,6 +568,7 @@ pub fn run_daemon() -> Result<()> {
             last_applied_brightness = config.wallpaper_brightness(&first_wp);
             active_cosmic_path = Some(apply_wallpaper(
                 &mut renderer,
+                &preloader,
                 &first_wp,
                 &config,
                 config.fade_duration_secs,
@@ -394,6 +578,12 @@ pub fn run_daemon() -> Result<()> {
     } else if let Some(existing) = existing_cosmic_wp {
         playlist.force_current(existing);
     }
+
+    // Immediately pre-decode the next scheduled wallpaper in the background
+    preloader.prefetch(
+        playlist.planned_next.as_deref(),
+        renderer_max_dims(&renderer),
+    );
 
     let mut cycle_start = Instant::now();
     let mut current_target_duration = config.sample_next_duration();
@@ -422,125 +612,17 @@ pub fn run_daemon() -> Result<()> {
             should_reload = true;
         }
 
-        // Process incoming IPC commands
+        // Collect all pending IPC commands so any queued `Reload` is applied before `Next`/`SetWallpaper`
+        let mut pending_cmds = Vec::new();
         while let Ok((mut stream, _)) = listener.accept() {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
             let mut buf = Vec::new();
             if stream.read_to_end(&mut buf).is_ok() {
                 if let Ok(cmd) = serde_json::from_slice::<IpcCommand>(&buf) {
-                    match cmd {
-                        IpcCommand::Reload => {
-                            should_reload = true;
-                        }
-                        IpcCommand::TogglePause => {
-                            config.paused = !config.paused;
-                            let _ = config.save();
-                            last_config_mtime = fs::metadata(SlideshowConfig::config_path())
-                                .and_then(|m| m.modified())
-                                .ok();
-                            state.paused = config.paused;
-                            if !config.paused {
-                                // Ensure our daemon owns the active wallpaper as soon as resumed
-                                if active_cosmic_path.is_none() {
-                                    if let Some(curr) = state.current_wallpaper.clone() {
-                                        if curr.is_file() {
-                                            last_applied_brightness =
-                                                config.wallpaper_brightness(&curr);
-                                            active_cosmic_path = Some(apply_wallpaper(
-                                                &mut renderer,
-                                                &curr,
-                                                &config,
-                                                0.0,
-                                            ));
-                                        }
-                                    }
-                                }
-                                cycle_start = Instant::now();
-                                current_target_duration = config.sample_next_duration();
-                                state.cycle_started_unix_ms = now_unix_ms();
-                                state.cycle_duration_ms =
-                                    current_target_duration.as_millis() as u64;
-                            }
-                            state.save();
-                        }
-                        IpcCommand::Next => {
-                            if let Some(next_wp) = playlist.advance_next() {
-                                state.transitioning = true;
-                                state.current_wallpaper = Some(next_wp.clone());
-                                state.next_wallpaper = playlist.planned_next.clone();
-                                state.save();
-
-                                last_applied_brightness = config.wallpaper_brightness(&next_wp);
-                                active_cosmic_path = Some(apply_wallpaper(
-                                    &mut renderer,
-                                    &next_wp,
-                                    &config,
-                                    config.fade_duration_secs,
-                                ));
-
-                                state.transitioning = false;
-                                cycle_start = Instant::now();
-                                current_target_duration = config.sample_next_duration();
-                                state.cycle_started_unix_ms = now_unix_ms();
-                                state.cycle_duration_ms =
-                                    current_target_duration.as_millis() as u64;
-                                state.save();
-                            }
-                        }
-                        IpcCommand::Prev => {
-                            if let Some(prev_wp) = playlist.advance_prev() {
-                                state.transitioning = true;
-                                state.current_wallpaper = Some(prev_wp.clone());
-                                state.next_wallpaper = playlist.planned_next.clone();
-                                state.save();
-
-                                last_applied_brightness = config.wallpaper_brightness(&prev_wp);
-                                active_cosmic_path = Some(apply_wallpaper(
-                                    &mut renderer,
-                                    &prev_wp,
-                                    &config,
-                                    config.fade_duration_secs,
-                                ));
-
-                                state.transitioning = false;
-                                cycle_start = Instant::now();
-                                current_target_duration = config.sample_next_duration();
-                                state.cycle_started_unix_ms = now_unix_ms();
-                                state.cycle_duration_ms =
-                                    current_target_duration.as_millis() as u64;
-                                state.save();
-                            }
-                        }
-                        IpcCommand::SetWallpaper(target_path) => {
-                            if target_path.is_file() {
-                                playlist.force_current(target_path.clone());
-                                state.transitioning = true;
-                                state.current_wallpaper = Some(target_path.clone());
-                                state.next_wallpaper = playlist.planned_next.clone();
-                                state.save();
-
-                                last_applied_brightness = config.wallpaper_brightness(&target_path);
-                                active_cosmic_path = Some(apply_wallpaper(
-                                    &mut renderer,
-                                    &target_path,
-                                    &config,
-                                    config.fade_duration_secs,
-                                ));
-
-                                state.transitioning = false;
-                                cycle_start = Instant::now();
-                                current_target_duration = config.sample_next_duration();
-                                state.cycle_started_unix_ms = now_unix_ms();
-                                state.cycle_duration_ms =
-                                    current_target_duration.as_millis() as u64;
-                                state.save();
-                            }
-                        }
-                        IpcCommand::Stop => {
-                            let _ = fs::remove_file(&sock_path);
-                            let _ = fs::remove_file(DaemonState::state_path());
-                            return Ok(());
-                        }
+                    if matches!(cmd, IpcCommand::Reload) {
+                        should_reload = true;
+                    } else {
+                        pending_cmds.push(cmd);
                     }
                 }
             }
@@ -562,8 +644,14 @@ pub fn run_daemon() -> Result<()> {
             state.active_rotation_count = playlist.enabled.len();
             state.next_wallpaper = playlist.planned_next.clone();
 
-            // If current wallpaper was unselected, removed, or no longer matches Day/Night period,
-            // switch immediately to an eligible wallpaper.
+            // Skip automatic wallpaper swap if an explicit switch IPC command is already queued right behind
+            let has_explicit_switch = pending_cmds.iter().any(|c| {
+                matches!(
+                    c,
+                    IpcCommand::Next | IpcCommand::Prev | IpcCommand::SetWallpaper(_)
+                )
+            });
+
             let current_still_enabled = state
                 .current_wallpaper
                 .as_ref()
@@ -577,30 +665,39 @@ pub fn run_daemon() -> Result<()> {
                 .unwrap_or(0);
             let brightness_changed = curr_brightness != last_applied_brightness;
 
-            if !current_still_enabled && !playlist.enabled.is_empty() {
-                if let Some(next_wp) = playlist.advance_next() {
-                    state.transitioning = true;
-                    state.current_wallpaper = Some(next_wp.clone());
-                    state.next_wallpaper = playlist.planned_next.clone();
-                    state.save();
+            if !has_explicit_switch {
+                if !current_still_enabled && !playlist.enabled.is_empty() {
+                    if let Some(next_wp) = playlist.advance_next() {
+                        state.transitioning = true;
+                        state.current_wallpaper = Some(next_wp.clone());
+                        state.next_wallpaper = playlist.planned_next.clone();
+                        state.save();
 
-                    last_applied_brightness = config.wallpaper_brightness(&next_wp);
-                    active_cosmic_path = Some(apply_wallpaper(
-                        &mut renderer,
-                        &next_wp,
-                        &config,
-                        config.fade_duration_secs,
-                    ));
-                    state.transitioning = false;
-                }
-                cycle_start = Instant::now();
-                current_target_duration = config.sample_next_duration();
-                state.cycle_started_unix_ms = now_unix_ms();
-                state.cycle_duration_ms = current_target_duration.as_millis() as u64;
-            } else if brightness_changed || scaling_changed {
-                if let Some(curr) = state.current_wallpaper.clone() {
-                    active_cosmic_path = Some(apply_wallpaper(&mut renderer, &curr, &config, 0.5));
-                    last_applied_brightness = curr_brightness;
+                        last_applied_brightness = config.wallpaper_brightness(&next_wp);
+                        active_cosmic_path = Some(apply_wallpaper(
+                            &mut renderer,
+                            &preloader,
+                            &next_wp,
+                            &config,
+                            config.fade_duration_secs,
+                        ));
+                        state.transitioning = false;
+                    }
+                    cycle_start = Instant::now();
+                    current_target_duration = config.sample_next_duration();
+                    state.cycle_started_unix_ms = now_unix_ms();
+                    state.cycle_duration_ms = current_target_duration.as_millis() as u64;
+                } else if brightness_changed || scaling_changed {
+                    if let Some(curr) = state.current_wallpaper.clone() {
+                        active_cosmic_path = Some(apply_wallpaper(
+                            &mut renderer,
+                            &preloader,
+                            &curr,
+                            &config,
+                            0.5,
+                        ));
+                        last_applied_brightness = curr_brightness;
+                    }
                 }
             }
 
@@ -610,7 +707,140 @@ pub fn run_daemon() -> Result<()> {
                 state.cycle_started_unix_ms = now_unix_ms();
                 state.cycle_duration_ms = current_target_duration.as_millis() as u64;
             }
+            preloader.prefetch(
+                playlist.planned_next.as_deref(),
+                renderer_max_dims(&renderer),
+            );
             state.save();
+        }
+
+        // Process non-reload IPC commands
+        for cmd in pending_cmds {
+            match cmd {
+                IpcCommand::Reload => {}
+                IpcCommand::TogglePause => {
+                    config.paused = !config.paused;
+                    let _ = config.save();
+                    last_config_mtime = fs::metadata(SlideshowConfig::config_path())
+                        .and_then(|m| m.modified())
+                        .ok();
+                    state.paused = config.paused;
+                    if !config.paused {
+                        if active_cosmic_path.is_none() {
+                            if let Some(curr) = state.current_wallpaper.clone() {
+                                if curr.is_file() {
+                                    last_applied_brightness = config.wallpaper_brightness(&curr);
+                                    active_cosmic_path = Some(apply_wallpaper(
+                                        &mut renderer,
+                                        &preloader,
+                                        &curr,
+                                        &config,
+                                        0.0,
+                                    ));
+                                }
+                            }
+                        }
+                        cycle_start = Instant::now();
+                        current_target_duration = config.sample_next_duration();
+                        state.cycle_started_unix_ms = now_unix_ms();
+                        state.cycle_duration_ms = current_target_duration.as_millis() as u64;
+                    }
+                    state.save();
+                }
+                IpcCommand::Next => {
+                    if let Some(next_wp) = playlist.advance_next() {
+                        state.transitioning = true;
+                        state.current_wallpaper = Some(next_wp.clone());
+                        state.next_wallpaper = playlist.planned_next.clone();
+                        state.save();
+
+                        last_applied_brightness = config.wallpaper_brightness(&next_wp);
+                        active_cosmic_path = Some(apply_wallpaper(
+                            &mut renderer,
+                            &preloader,
+                            &next_wp,
+                            &config,
+                            config.fade_duration_secs,
+                        ));
+
+                        state.transitioning = false;
+                        cycle_start = Instant::now();
+                        current_target_duration = config.sample_next_duration();
+                        state.cycle_started_unix_ms = now_unix_ms();
+                        state.cycle_duration_ms = current_target_duration.as_millis() as u64;
+                        state.save();
+
+                        preloader.prefetch(
+                            playlist.planned_next.as_deref(),
+                            renderer_max_dims(&renderer),
+                        );
+                    }
+                }
+                IpcCommand::Prev => {
+                    if let Some(prev_wp) = playlist.advance_prev() {
+                        state.transitioning = true;
+                        state.current_wallpaper = Some(prev_wp.clone());
+                        state.next_wallpaper = playlist.planned_next.clone();
+                        state.save();
+
+                        last_applied_brightness = config.wallpaper_brightness(&prev_wp);
+                        active_cosmic_path = Some(apply_wallpaper(
+                            &mut renderer,
+                            &preloader,
+                            &prev_wp,
+                            &config,
+                            config.fade_duration_secs,
+                        ));
+
+                        state.transitioning = false;
+                        cycle_start = Instant::now();
+                        current_target_duration = config.sample_next_duration();
+                        state.cycle_started_unix_ms = now_unix_ms();
+                        state.cycle_duration_ms = current_target_duration.as_millis() as u64;
+                        state.save();
+
+                        preloader.prefetch(
+                            playlist.planned_next.as_deref(),
+                            renderer_max_dims(&renderer),
+                        );
+                    }
+                }
+                IpcCommand::SetWallpaper(target_path) => {
+                    if target_path.is_file() {
+                        playlist.force_current(target_path.clone());
+                        state.transitioning = true;
+                        state.current_wallpaper = Some(target_path.clone());
+                        state.next_wallpaper = playlist.planned_next.clone();
+                        state.save();
+
+                        last_applied_brightness = config.wallpaper_brightness(&target_path);
+                        active_cosmic_path = Some(apply_wallpaper(
+                            &mut renderer,
+                            &preloader,
+                            &target_path,
+                            &config,
+                            config.fade_duration_secs,
+                        ));
+
+                        state.transitioning = false;
+                        cycle_start = Instant::now();
+                        current_target_duration = config.sample_next_duration();
+                        state.cycle_started_unix_ms = now_unix_ms();
+                        state.cycle_duration_ms = current_target_duration.as_millis() as u64;
+                        state.save();
+
+                        preloader.prefetch(
+                            playlist.planned_next.as_deref(),
+                            renderer_max_dims(&renderer),
+                        );
+                    }
+                }
+                IpcCommand::Stop => {
+                    let _ = fs::remove_file(&sock_path);
+                    let _ = fs::remove_file(DaemonState::state_path());
+                    return Ok(());
+                }
+            }
         }
 
         // Check every second:
@@ -644,6 +874,7 @@ pub fn run_daemon() -> Result<()> {
                         last_applied_brightness = config.wallpaper_brightness(&next_wp);
                         active_cosmic_path = Some(apply_wallpaper(
                             &mut renderer,
+                            &preloader,
                             &next_wp,
                             &config,
                             config.fade_duration_secs,
@@ -655,6 +886,10 @@ pub fn run_daemon() -> Result<()> {
                     state.cycle_started_unix_ms = now_unix_ms();
                     state.cycle_duration_ms = current_target_duration.as_millis() as u64;
                 }
+                preloader.prefetch(
+                    playlist.planned_next.as_deref(),
+                    renderer_max_dims(&renderer),
+                );
                 state.save();
             }
 
@@ -697,6 +932,7 @@ pub fn run_daemon() -> Result<()> {
                 last_applied_brightness = config.wallpaper_brightness(&next_wp);
                 active_cosmic_path = Some(apply_wallpaper(
                     &mut renderer,
+                    &preloader,
                     &next_wp,
                     &config,
                     config.fade_duration_secs,
@@ -709,8 +945,13 @@ pub fn run_daemon() -> Result<()> {
             state.cycle_duration_ms = current_target_duration.as_millis() as u64;
             state.next_wallpaper = playlist.planned_next.clone();
             state.save();
+
+            preloader.prefetch(
+                playlist.planned_next.as_deref(),
+                renderer_max_dims(&renderer),
+            );
         }
 
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
