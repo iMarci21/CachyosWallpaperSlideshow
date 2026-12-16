@@ -82,16 +82,22 @@ pub enum FadeStyle {
     #[default]
     Crossfade,
     CenterExpand,
+    SoftWipe,
     Random,
 }
 
 impl FadeStyle {
-    pub const CONCRETE_STYLES: [FadeStyle; 2] = [FadeStyle::Crossfade, FadeStyle::CenterExpand];
+    pub const CONCRETE_STYLES: [FadeStyle; 3] = [
+        FadeStyle::Crossfade,
+        FadeStyle::CenterExpand,
+        FadeStyle::SoftWipe,
+    ];
 
     pub fn as_str(&self) -> &'static str {
         match self {
             FadeStyle::Crossfade => "Smooth Crossfade (Full Screen)",
             FadeStyle::CenterExpand => "Center Expand (Radial Fade)",
+            FadeStyle::SoftWipe => "Soft Directional Wipe (Left → Right)",
             FadeStyle::Random => "Random (Pick Each Transition)",
         }
     }

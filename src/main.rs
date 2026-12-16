@@ -109,7 +109,8 @@ mod tests {
         FadeStyle, OrderMode, ScalingMode, SlideshowConfig, TimePeriod, TimeUnit, WallpaperSchedule,
     };
     use crate::wayland::{
-        alpha_multiplier, blend_center_expand_xrgb8888, blend_xrgb8888, smootherstep,
+        alpha_multiplier, blend_center_expand_xrgb8888, blend_soft_wipe_xrgb8888, blend_xrgb8888,
+        smootherstep,
         DecodedWallpaper,
     };
     use image::{DynamicImage, Rgb, RgbImage};
@@ -174,19 +175,65 @@ mod tests {
             FadeStyle::CenterExpand.resolve_for_transition(),
             FadeStyle::CenterExpand
         );
+        assert_eq!(
+            FadeStyle::SoftWipe.resolve_for_transition(),
+            FadeStyle::SoftWipe
+        );
 
         let mut saw_crossfade = false;
         let mut saw_center_expand = false;
-        for _ in 0..200 {
+        let mut saw_soft_wipe = false;
+        for _ in 0..300 {
             let resolved = FadeStyle::Random.resolve_for_transition();
             assert_ne!(resolved, FadeStyle::Random);
             match resolved {
                 FadeStyle::Crossfade => saw_crossfade = true,
                 FadeStyle::CenterExpand => saw_center_expand = true,
+                FadeStyle::SoftWipe => saw_soft_wipe = true,
                 FadeStyle::Random => unreachable!(),
             }
         }
-        assert!(saw_crossfade && saw_center_expand);
+        assert!(saw_crossfade && saw_center_expand && saw_soft_wipe);
+    }
+
+    #[test]
+    fn test_soft_wipe_blending() {
+        let w = 200u32;
+        let h = 40u32;
+        let pixels = (w * h) as usize;
+        let mut from = vec![0u8; pixels * 4];
+        let mut to = vec![0u8; pixels * 4];
+        for px in from.chunks_exact_mut(4) {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+            px[3] = 255;
+        }
+        for px in to.chunks_exact_mut(4) {
+            px[0] = 200;
+            px[1] = 120;
+            px[2] = 60;
+            px[3] = 255;
+        }
+        let mut dst = vec![0u8; pixels * 4];
+
+        blend_soft_wipe_xrgb8888(&from, &to, &mut dst, w, h, 0.0);
+        assert_eq!(dst, from);
+
+        blend_soft_wipe_xrgb8888(&from, &to, &mut dst, w, h, 1.0);
+        assert_eq!(dst, to);
+
+        // Midpoint: left edge is fully revealed, right edge is still old image, monotonic L -> R
+        blend_soft_wipe_xrgb8888(&from, &to, &mut dst, w, h, 0.5);
+        let idx = |x: u32, y: u32| ((y * w + x) as usize) * 4;
+        assert_eq!(dst[idx(0, 0)], 200);
+        assert_eq!(dst[idx(w - 1, 0)], 0);
+        // Same column across rows must match
+        assert_eq!(dst[idx(100, 0)], dst[idx(100, h - 1)]);
+        // Monotonic non-increasing from left to right
+        for x in 1..w {
+            assert!(dst[idx(x - 1, 0)] >= dst[idx(x, 0)]);
+        }
     }
 
     #[test]

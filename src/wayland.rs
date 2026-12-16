@@ -646,6 +646,86 @@ pub fn blend_center_expand_xrgb8888(
         });
 }
 
+/// Fast parallel soft directional wipe (left -> right) between two `Xrgb8888` buffers.
+///
+/// Precomputes the horizontal quintic-feathered alpha strip once per frame (fits in L1 cache)
+/// and uses direct `copy_from_slice` (`memcpy`) outside the feathered band for effortless 120 Hz.
+pub fn blend_soft_wipe_xrgb8888(
+    from: &[u8],
+    to: &[u8],
+    dst: &mut [u8],
+    width: u32,
+    height: u32,
+    progress: f32,
+) {
+    let t = progress.clamp(0.0, 1.0);
+    if t <= 0.0 || width == 0 || height == 0 {
+        dst.copy_from_slice(from);
+        return;
+    }
+    if t >= 1.0 {
+        dst.copy_from_slice(to);
+        return;
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w * 4;
+    if from.len() < row_bytes * h || to.len() < row_bytes * h || dst.len() < row_bytes * h {
+        return;
+    }
+
+    let eased = t * t * (3.0 - 2.0 * t);
+    let wf = w as f32;
+    let feather = (wf * 0.40).max(1.0);
+    let inv_feather = 1.0 / feather;
+
+    let x_front = eased * (wf + feather);
+    let x_back = x_front - feather;
+
+    let blend_start = ((x_back - 0.5).floor().max(0.0) as usize).min(w);
+    let blend_end = ((x_front + 0.5).ceil().max(0.0) as usize)
+        .min(w)
+        .max(blend_start);
+
+    let alphas: Vec<u32> = (blend_start..blend_end)
+        .map(|x| {
+            let u = ((x_front - (x as f32 + 0.5)) * inv_feather).clamp(0.0, 1.0);
+            (smootherstep(u) * 256.0).round() as u32
+        })
+        .collect();
+
+    dst[..row_bytes * h]
+        .par_chunks_exact_mut(row_bytes)
+        .enumerate()
+        .for_each(|(y, dst_row)| {
+            let row_off = y * row_bytes;
+            let from_row = &from[row_off..row_off + row_bytes];
+            let to_row = &to[row_off..row_off + row_bytes];
+
+            if blend_start > 0 {
+                dst_row[..blend_start * 4].copy_from_slice(&to_row[..blend_start * 4]);
+            }
+            for (i, &alpha) in alphas.iter().enumerate() {
+                let inv_alpha = 256u32.saturating_sub(alpha);
+                let off = (blend_start + i) * 4;
+                dst_row[off] = (((from_row[off] as u32 * inv_alpha)
+                    + (to_row[off] as u32 * alpha))
+                    >> 8) as u8;
+                dst_row[off + 1] = (((from_row[off + 1] as u32 * inv_alpha)
+                    + (to_row[off + 1] as u32 * alpha))
+                    >> 8) as u8;
+                dst_row[off + 2] = (((from_row[off + 2] as u32 * inv_alpha)
+                    + (to_row[off + 2] as u32 * alpha))
+                    >> 8) as u8;
+                dst_row[off + 3] = 255;
+            }
+            if blend_end < w {
+                dst_row[blend_end * 4..].copy_from_slice(&from_row[blend_end * 4..]);
+            }
+        });
+}
+
 struct CachedOutputBuffer {
     phys_w: u32,
     phys_h: u32,
@@ -765,6 +845,14 @@ impl OutputSurface {
                     blend_progress,
                 ),
                 FadeStyle::CenterExpand => blend_center_expand_xrgb8888(
+                    &self.from_pixels,
+                    &self.to_pixels,
+                    &mut canvas[..byte_len],
+                    self.phys_w,
+                    self.phys_h,
+                    blend_progress,
+                ),
+                FadeStyle::SoftWipe => blend_soft_wipe_xrgb8888(
                     &self.from_pixels,
                     &self.to_pixels,
                     &mut canvas[..byte_len],

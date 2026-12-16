@@ -980,6 +980,7 @@ impl SlideshowApp {
                                 for style in [
                                     FadeStyle::Crossfade,
                                     FadeStyle::CenterExpand,
+                                    FadeStyle::SoftWipe,
                                     FadeStyle::Random,
                                 ] {
                                     if ui
