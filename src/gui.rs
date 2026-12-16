@@ -973,22 +973,42 @@ impl SlideshowApp {
 
                     ui.add_space(8.0);
                     ui.label(RichText::new("Fade Style:").strong());
-                    egui::ComboBox::from_id_salt("fade_style_combo")
-                        .selected_text(self.config.fade_style.as_str())
-                        .show_ui(ui, |ui| {
-                            for style in [FadeStyle::Crossfade, FadeStyle::CenterExpand] {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.config.fade_style,
-                                        style,
-                                        style.as_str(),
-                                    )
-                                    .changed()
-                                {
-                                    self.maybe_auto_save();
+                    ui.horizontal_wrapped(|ui| {
+                        egui::ComboBox::from_id_salt("fade_style_combo")
+                            .selected_text(self.config.fade_style.as_str())
+                            .show_ui(ui, |ui| {
+                                for style in [
+                                    FadeStyle::Crossfade,
+                                    FadeStyle::CenterExpand,
+                                    FadeStyle::Random,
+                                ] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.fade_style,
+                                            style,
+                                            style.as_str(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.maybe_auto_save();
+                                    }
                                 }
-                            }
-                        });
+                            });
+
+                        let is_random = self.config.fade_style == FadeStyle::Random;
+                        if ui
+                            .selectable_label(is_random, "🎲 Random")
+                            .on_hover_text("Randomly pick one of the available fade styles on every transition")
+                            .clicked()
+                        {
+                            self.config.fade_style = if is_random {
+                                FadeStyle::Crossfade
+                            } else {
+                                FadeStyle::Random
+                            };
+                            self.maybe_auto_save();
+                        }
+                    });
 
                     ui.add_space(8.0);
                     ui.label(RichText::new("Smooth Crossfade Duration:").strong());

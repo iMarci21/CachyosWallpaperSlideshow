@@ -758,7 +758,7 @@ impl OutputSurface {
 
         if self.from_pixels.len() == byte_len {
             match fade_style {
-                FadeStyle::Crossfade => blend_xrgb8888(
+                FadeStyle::Crossfade | FadeStyle::Random => blend_xrgb8888(
                     &self.from_pixels,
                     &self.to_pixels,
                     &mut canvas[..byte_len],
@@ -1455,6 +1455,7 @@ impl WaylandRenderer {
     ) -> Result<PathBuf> {
         self.dispatch_pending()?;
         self.state.scaling_mode = scaling_mode;
+        let fade_style = fade_style.resolve_for_transition();
 
         let Some(prev_wp) = self.state.from_wallpaper.clone() else {
             let cosmic_path = resolve_cosmic_path_fast(original_path, &wallpaper, brightness);

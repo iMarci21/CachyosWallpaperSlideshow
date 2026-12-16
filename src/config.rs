@@ -82,13 +82,30 @@ pub enum FadeStyle {
     #[default]
     Crossfade,
     CenterExpand,
+    Random,
 }
 
 impl FadeStyle {
+    pub const CONCRETE_STYLES: [FadeStyle; 2] = [FadeStyle::Crossfade, FadeStyle::CenterExpand];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             FadeStyle::Crossfade => "Smooth Crossfade (Full Screen)",
             FadeStyle::CenterExpand => "Center Expand (Radial Fade)",
+            FadeStyle::Random => "Random (Pick Each Transition)",
+        }
+    }
+
+    /// Resolves `FadeStyle::Random` to one of the concrete fade styles at random;
+    /// concrete styles return themselves unchanged.
+    pub fn resolve_for_transition(self) -> FadeStyle {
+        match self {
+            FadeStyle::Random => {
+                let mut rng = rand::thread_rng();
+                let idx = rng.gen_range(0..Self::CONCRETE_STYLES.len());
+                Self::CONCRETE_STYLES[idx]
+            }
+            other => other,
         }
     }
 }

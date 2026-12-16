@@ -165,6 +165,31 @@ mod tests {
     }
 
     #[test]
+    fn test_random_fade_style_resolution() {
+        assert_eq!(
+            FadeStyle::Crossfade.resolve_for_transition(),
+            FadeStyle::Crossfade
+        );
+        assert_eq!(
+            FadeStyle::CenterExpand.resolve_for_transition(),
+            FadeStyle::CenterExpand
+        );
+
+        let mut saw_crossfade = false;
+        let mut saw_center_expand = false;
+        for _ in 0..200 {
+            let resolved = FadeStyle::Random.resolve_for_transition();
+            assert_ne!(resolved, FadeStyle::Random);
+            match resolved {
+                FadeStyle::Crossfade => saw_crossfade = true,
+                FadeStyle::CenterExpand => saw_center_expand = true,
+                FadeStyle::Random => unreachable!(),
+            }
+        }
+        assert!(saw_crossfade && saw_center_expand);
+    }
+
+    #[test]
     fn test_center_expand_radial_blending() {
         let w = 200u32;
         let h = 100u32;
