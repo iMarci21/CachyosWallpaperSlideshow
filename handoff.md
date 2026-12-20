@@ -1,9 +1,9 @@
 # CachyOS Wallpaper Slideshow — Technical Handoff
 
-> **Last updated:** 2026-12-06  
+> **Last updated:** 2026-12-20  
 > **Project root:** `/home/marci/Documents/Projects/CachyosWallpaperSlideshow`  
 > **Binary:** `target/release/cachyos-wallpaper-slideshow` (symlinked at `~/.local/bin/cachyos-wallpaper-slideshow`)  
-> **Status:** Clean release build, 10/10 unit tests passing, verified live on COSMIC 1.12 (`cosmic-comp` / `cosmic-bg` 1.12.0).
+> **Status:** Clean release build, 11/11 unit tests passing, verified live on COSMIC 1.12 (`cosmic-comp` / `cosmic-bg` 1.12.0).
 
 ---
 
@@ -31,7 +31,7 @@ While idle between transitions, the daemon owns **no Wayland layer surfaces** an
 | `src/config.rs` | Persistent config (`SlideshowConfig`), runtime state (`DaemonState`), IPC command enum (`IpcCommand`), Day/Night time period math, brightness LUT (`create_brightness_lut`), fast display-capped brightness PNG writer (`write_brightness_adjusted_rgb_for_cosmic`), and all **COSMIC 1.12+ config sync / detection / atomic write / `cosmic-bg` commit detection** logic. |
 | `src/daemon.rs` | Long-running slideshow daemon (`run_daemon`), Unix socket IPC server, config mtime watcher, `WallpaperPreloader` (async pre-decoder + 3-entry MRU cache), `RotationPlaylist` (Sequential / Shuffle + history + Day/Night filtering), systemd user unit helpers, and the 1-second active COSMIC ownership guard. |
 | `src/wayland.rs` | `DecodedWallpaper` (parallel Rayon box-area/bilinear downscaler & single-pass `Xrgb8888` + inline brightness LUT renderer), `WaylandRenderer` / `WaylandLayerState` (GPU `wp_alpha_modifier_v1` + `wl_subsurface` VSync crossfade, HiDPI `wp_fractional_scale_v1` + `wp_viewporter`, double-buffered CPU fallback, `cached_from_buffers`, and persistent `CosmicSyncWorker` thread). |
-| `src/gui.rs` | `eframe`/`egui` control panel for managing wallpaper list, per-wallpaper brightness (`-100..=100`), Day/Night/Always schedules, fade style (`Smooth Crossfade` / `Center Expand` / `Soft Directional Wipe` / `Random` + `🎲 Random` toggle button), scaling mode (`Zoom`/`Fit`/`Stretch`), fade duration, interval + jitter, daemon start/stop/pause, and immediate `Fade Next`/`Prev`/`SetWallpaper` triggers. |
+| `src/gui.rs` | `eframe`/`egui` control panel for managing wallpaper list, per-wallpaper brightness (`-100..=100`), Day/Night/Always schedules, fade style (`Smooth Crossfade` / `Center Expand` / `Soft Directional Wipe` / `Random` + `🎲 Random` toggle button), scaling mode (`Zoom`/`Fit`/`Stretch`), fade duration, interval + jitter, daemon start/stop/pause, animated **Pause Timer on Battery** toggle button, and immediate `Fade Next`/`Prev`/`SetWallpaper` triggers. |
 
 ---
 
@@ -123,9 +123,9 @@ COSMIC 1.12 (`cosmic-bg 1.12.0`) introduced major background config changes that
 
 | Path | Purpose |
 | --- | --- |
-| `~/.config/cachyos-wallpaper-slideshow/config.json` | Persistent `SlideshowConfig` (wallpaper entries with `path`, `enabled`, `brightness`, `schedule`; `interval_value`/`unit`, `randomize_interval`, `jitter_value`, `order_mode`, `fade_style` (`Crossfade` | `CenterExpand` | `SoftWipe` | `Random`), `fade_duration_secs`, `scaling_mode`, `paused`, `sync_cosmic_config`, `day_start_minutes`, `night_start_minutes`). |
+| `~/.config/cachyos-wallpaper-slideshow/config.json` | Persistent `SlideshowConfig` (wallpaper entries with `path`, `enabled`, `brightness`, `schedule`; `interval_value`/`unit`, `randomize_interval`, `jitter_value`, `order_mode`, `fade_style` (`Crossfade` | `CenterExpand` | `SoftWipe` | `Random`), `fade_duration_secs`, `scaling_mode`, `paused`, `pause_on_battery`, `sync_cosmic_config`, `day_start_minutes`, `night_start_minutes`). |
 | `$XDG_RUNTIME_DIR/cachyos-wallpaper-slideshow.sock` | Unix domain socket accepting JSON-serialized `IpcCommand` (`Next`, `Prev`, `TogglePause`, `Reload`, `SetWallpaper(PathBuf)`, `Stop`). |
-| `$XDG_RUNTIME_DIR/cachyos-wallpaper-slideshow-state.json` | Live `DaemonState` polled by CLI `status` and GUI (`pid`, `running`, `paused`, `current_wallpaper`, `next_wallpaper`, `cycle_started_unix_ms`, `cycle_duration_ms`, `active_rotation_count`, `active_period`, `transitioning`, `backend_info`). |
+| `$XDG_RUNTIME_DIR/cachyos-wallpaper-slideshow-state.json` | Live `DaemonState` polled by CLI `status` and GUI (`pid`, `running`, `paused`, `battery_paused`, `current_wallpaper`, `next_wallpaper`, `cycle_started_unix_ms`, `cycle_duration_ms`, `active_rotation_count`, `active_period`, `transitioning`, `backend_info`). |
 | `$XDG_RUNTIME_DIR/cachyos-wallpaper-slideshow/rendered_wallpaper_<pid>_<seq>.png` | Temporary brightness-adjusted PNG handed to `cosmic-bg` (cleaned up automatically). |
 | `~/.config/systemd/user/cachyos-wallpaper-slideshow.service` | Optional systemd user service managed via GUI autostart toggle (`set_systemd_autostart`). |
 
@@ -134,9 +134,9 @@ COSMIC 1.12 (`cosmic-bg 1.12.0`) introduced major background config changes that
 ## 4. Build, Test & Benchmark Reference
 
 ```bash
-# Run unit tests (10 tests covering interval jitter, smoothstep/smootherstep, center-expand radial fade,
-# alpha_multiplier, DecodedWallpaper downscale/XRGB/Zoom/Fit/Stretch/brightness,
-# brightness LUT, Day/Night boundaries, and COSMIC 1.12 RON formatting)
+# Run unit tests (11 tests covering interval jitter, smoothstep/smootherstep, center-expand radial fade,
+# soft directional wipe, random fade resolution, alpha_multiplier, DecodedWallpaper downscale/XRGB/Zoom/Fit/Stretch/brightness,
+# brightness LUT, Day/Night boundaries, sysfs battery detection, and COSMIC 1.12 RON formatting)
 cargo test
 
 # Build release binary (used directly via ~/.local/bin/cachyos-wallpaper-slideshow symlink)
