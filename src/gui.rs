@@ -1,7 +1,7 @@
 use crate::config::{
-    collect_images_from_dir, format_duration_human, format_time_hhmm, is_supported_image,
-    local_time_minutes, DaemonState, FadeStyle, IpcCommand, OrderMode, ScalingMode, SlideshowConfig,
-    TimePeriod, TimeUnit, WallpaperSchedule,
+    collect_images_from_dir, format_duration_human, format_time_hhmm, is_on_battery,
+    is_supported_image, local_time_minutes, DaemonState, FadeStyle, IpcCommand, OrderMode,
+    ScalingMode, SlideshowConfig, TimePeriod, TimeUnit, WallpaperSchedule,
 };
 use crate::daemon::{
     is_daemon_running, is_systemd_autostart_enabled, send_ipc_command, set_systemd_autostart,
@@ -61,6 +61,8 @@ pub struct SlideshowApp {
     status_toast: Option<(String, Instant)>,
     daemon_state: Option<DaemonState>,
     last_state_poll: Instant,
+    on_battery: bool,
+    last_power_poll: Instant,
     systemd_autostart: bool,
     search_query: String,
     filter_only_selected: bool,
@@ -92,6 +94,8 @@ impl SlideshowApp {
             status_toast: None,
             daemon_state: DaemonState::load(),
             last_state_poll: Instant::now() - Duration::from_secs(5),
+            on_battery: is_on_battery(),
+            last_power_poll: Instant::now(),
             systemd_autostart: is_systemd_autostart_enabled(),
             search_query: String::new(),
             filter_only_selected: false,
@@ -365,6 +369,120 @@ impl SlideshowApp {
         }
     }
 
+    fn render_battery_pause_button(
+        ui: &mut egui::Ui,
+        enabled: &mut bool,
+        on_battery: bool,
+    ) -> bool {
+        let desired_size = Vec2::new(ui.available_width().max(180.0), 36.0);
+        let (rect, mut resp) = ui.allocate_exact_size(desired_size, Sense::click());
+        let mut changed = false;
+        if resp.clicked() {
+            *enabled = !*enabled;
+            changed = true;
+            resp.mark_changed();
+        }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        let active_now = *enabled && on_battery;
+        let hovered = resp.hovered();
+
+        let (bg, border, text_col, track_col) = if active_now {
+            (
+                if hovered {
+                    Color32::from_rgb(64, 50, 26)
+                } else {
+                    Color32::from_rgb(50, 40, 22)
+                },
+                Color32::from_rgb(240, 185, 75),
+                Color32::from_rgb(255, 224, 140),
+                Color32::from_rgb(235, 175, 60),
+            )
+        } else if *enabled {
+            (
+                if hovered {
+                    Color32::from_rgb(26, 54, 58)
+                } else {
+                    Color32::from_rgb(20, 43, 47)
+                },
+                Color32::from_rgb(70, 215, 180),
+                Color32::from_rgb(175, 250, 232),
+                Color32::from_rgb(40, 200, 165),
+            )
+        } else {
+            (
+                if hovered {
+                    Color32::from_rgb(31, 37, 52)
+                } else {
+                    Color32::from_rgb(20, 24, 35)
+                },
+                if hovered {
+                    Color32::from_rgb(76, 88, 116)
+                } else {
+                    Color32::from_rgb(50, 58, 78)
+                },
+                Color32::from_gray(205),
+                Color32::from_rgb(54, 62, 82),
+            )
+        };
+
+        let painter = ui.painter();
+        let radius = CornerRadius::same(9);
+        painter.rect_filled(rect, radius, bg);
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(if *enabled { 1.25_f32 } else { 1.0_f32 }, border),
+            egui::StrokeKind::Inside,
+        );
+
+        // Left icon + title
+        let label_text = if active_now {
+            "🔋 Pause Timer on Battery  •  Active"
+        } else {
+            "🔋 Pause Timer on Battery"
+        };
+        painter.text(
+            egui::pos2(rect.left() + 12.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label_text,
+            FontId::proportional(13.0),
+            text_col,
+        );
+
+        // Right animated capsule toggle switch
+        let anim = ui.ctx().animate_bool_responsive(resp.id, *enabled);
+        let track_w = 34.0_f32;
+        let track_h = 18.0_f32;
+        let track_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 12.0 - track_w * 0.5, rect.center().y),
+            Vec2::new(track_w, track_h),
+        );
+        painter.rect_filled(track_rect, CornerRadius::same(9), track_col);
+
+        let knob_r = 6.5_f32;
+        let knob_x = egui::lerp((track_rect.left() + 9.0)..=(track_rect.right() - 9.0), anim);
+        let knob_col = if *enabled {
+            Color32::from_rgb(245, 252, 255)
+        } else {
+            Color32::from_gray(190)
+        };
+        painter.circle_filled(egui::pos2(knob_x, track_rect.center().y), knob_r, knob_col);
+
+        let status_note = if on_battery {
+            "Power status: On battery (discharging)"
+        } else {
+            "Power status: Plugged in (AC)"
+        };
+        resp.on_hover_text(format!(
+            "Automatically pause the rotation countdown timer while running on battery power.\nManual Prev / Fade Next buttons still work anytime.\n{status_note}"
+        ));
+
+        changed
+    }
+
     fn render_top_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.heading(
@@ -380,11 +498,18 @@ impl SlideshowApp {
                 .as_ref()
                 .map(|s| s.paused)
                 .unwrap_or(self.config.paused);
+            let battery_paused = self
+                .daemon_state
+                .as_ref()
+                .map(|s| s.battery_paused)
+                .unwrap_or(self.config.pause_on_battery && self.on_battery);
 
             let (badge_text, badge_color) = if !running {
                 ("● Daemon Stopped", Color32::from_rgb(235, 95, 95))
             } else if paused {
                 ("⏸ Rotation Paused", Color32::from_rgb(240, 190, 75))
+            } else if battery_paused {
+                ("🔋 Paused (On Battery)", Color32::from_rgb(240, 190, 75))
             } else {
                 ("● Smooth Rotation Active", Color32::from_rgb(70, 230, 155))
             };
@@ -582,7 +707,7 @@ impl SlideshowApp {
                         ui.add_space(6.0);
                         let rem = state.remaining_secs();
                         let total_cycle = state.cycle_duration_ms as f64 / 1000.0;
-                        let prog = if state.paused {
+                        let prog = if state.paused || state.battery_paused {
                             0.0
                         } else {
                             state.progress_fraction()
@@ -592,6 +717,8 @@ impl SlideshowApp {
                             "Crossfading wallpaper now...".to_string()
                         } else if state.paused {
                             "Paused".to_string()
+                        } else if state.battery_paused {
+                            "🔋 Timer paused on battery".to_string()
                         } else if state.active_rotation_count == 0 {
                             format!(
                                 "No wallpapers scheduled for {} {}",
@@ -670,6 +797,20 @@ impl SlideshowApp {
                             let _ = spawn_daemon_background();
                             self.show_toast("Started background slideshow daemon");
                         }
+                    }
+
+                    ui.add_space(8.0);
+                    let on_bat = self
+                        .daemon_state
+                        .as_ref()
+                        .map(|s| s.battery_paused || self.on_battery)
+                        .unwrap_or(self.on_battery);
+                    if Self::render_battery_pause_button(
+                        ui,
+                        &mut self.config.pause_on_battery,
+                        on_bat,
+                    ) {
+                        self.maybe_auto_save();
                     }
 
                     ui.add_space(6.0);
@@ -1731,6 +1872,10 @@ impl eframe::App for SlideshowApp {
         if self.last_state_poll.elapsed() >= Duration::from_millis(250) {
             self.daemon_state = DaemonState::load();
             self.last_state_poll = Instant::now();
+        }
+        if self.last_power_poll.elapsed() >= Duration::from_secs(2) {
+            self.on_battery = is_on_battery();
+            self.last_power_poll = Instant::now();
         }
 
         egui::TopBottomPanel::top("top_header_panel")

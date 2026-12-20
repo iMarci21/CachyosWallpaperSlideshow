@@ -1,7 +1,7 @@
 use crate::config::{
     cleanup_old_rendered_wallpapers, current_cosmic_wallpaper, ensure_cosmic_background_synced,
-    now_unix_ms, resolve_wallpaper_for_cosmic, sync_cosmic_background_file, DaemonState,
-    IpcCommand, OrderMode, SlideshowConfig, TimePeriod,
+    is_on_battery, now_unix_ms, resolve_wallpaper_for_cosmic, sync_cosmic_background_file,
+    DaemonState, IpcCommand, OrderMode, SlideshowConfig, TimePeriod,
 };
 use crate::wayland::{DecodedWallpaper, WaylandRenderer};
 use anyhow::{Context, Result};
@@ -539,10 +539,12 @@ pub fn run_daemon() -> Result<()> {
 
     let preloader = WallpaperPreloader::new();
     let mut playlist = RotationPlaylist::new(&config, active_period);
+    let mut battery_paused = config.pause_on_battery && is_on_battery();
     let mut state = DaemonState {
         pid: std::process::id(),
         running: true,
         paused: config.paused,
+        battery_paused,
         current_wallpaper: existing_cosmic_wp.clone(),
         next_wallpaper: playlist.planned_next.clone(),
         cycle_started_unix_ms: now_unix_ms(),
@@ -558,7 +560,7 @@ pub fn run_daemon() -> Result<()> {
     let mut active_cosmic_path: Option<PathBuf> = None;
 
     // Perform initial wallpaper setup if not paused (or if no existing wallpaper was set)
-    if !config.paused || existing_cosmic_wp.is_none() {
+    if (!config.paused && !battery_paused) || existing_cosmic_wp.is_none() {
         if let Some(first_wp) = playlist.advance_next() {
             state.transitioning = true;
             state.current_wallpaper = Some(first_wp.clone());
@@ -639,7 +641,11 @@ pub fn run_daemon() -> Result<()> {
             config = new_cfg;
             active_period = config.current_time_period();
             playlist.rebuild(&config, active_period);
+            let new_battery_paused = config.pause_on_battery && is_on_battery();
+            let resumed_from_battery = battery_paused && !new_battery_paused;
+            battery_paused = new_battery_paused;
             state.paused = config.paused;
+            state.battery_paused = battery_paused;
             state.active_period = Some(active_period);
             state.active_rotation_count = playlist.enabled.len();
             state.next_wallpaper = playlist.planned_next.clone();
@@ -701,7 +707,7 @@ pub fn run_daemon() -> Result<()> {
                 }
             }
 
-            if timing_changed {
+            if timing_changed || resumed_from_battery {
                 cycle_start = Instant::now();
                 current_target_duration = config.sample_next_duration();
                 state.cycle_started_unix_ms = now_unix_ms();
@@ -844,11 +850,26 @@ pub fn run_daemon() -> Result<()> {
         }
 
         // Check every second:
-        // 1. Whether local clock crossed between Day and Night
-        // 2. Whether COSMIC's active background config drifted (e.g. theme bundle switch or
+        // 1. Whether battery power status changed (for Pause Timer on Battery)
+        // 2. Whether local clock crossed between Day and Night
+        // 3. Whether COSMIC's active background config drifted (e.g. theme bundle switch or
         //    COSMIC Settings overwrite) while our daemon is active, and re-assert our wallpaper.
         if last_period_check.elapsed() >= Duration::from_secs(1) {
             last_period_check = Instant::now();
+            let new_battery_paused = config.pause_on_battery && is_on_battery();
+            if new_battery_paused != battery_paused {
+                let resumed_from_battery = battery_paused && !new_battery_paused;
+                battery_paused = new_battery_paused;
+                state.battery_paused = battery_paused;
+                if resumed_from_battery {
+                    cycle_start = Instant::now();
+                    current_target_duration = config.sample_next_duration();
+                    state.cycle_started_unix_ms = now_unix_ms();
+                    state.cycle_duration_ms = current_target_duration.as_millis() as u64;
+                }
+                state.save();
+            }
+
             let now_period = config.current_time_period();
             if now_period != active_period {
                 active_period = now_period;
@@ -864,7 +885,11 @@ pub fn run_daemon() -> Result<()> {
                     .unwrap_or(false);
 
                 // Smoothly switch right away if the current wallpaper belonged exclusively to the previous period
-                if !config.paused && !current_matches_new_period && !playlist.enabled.is_empty() {
+                if !config.paused
+                    && !battery_paused
+                    && !current_matches_new_period
+                    && !playlist.enabled.is_empty()
+                {
                     if let Some(next_wp) = playlist.advance_next() {
                         state.transitioning = true;
                         state.current_wallpaper = Some(next_wp.clone());
@@ -920,6 +945,7 @@ pub fn run_daemon() -> Result<()> {
 
         // Check rotation timer
         if !config.paused
+            && !battery_paused
             && !playlist.enabled.is_empty()
             && cycle_start.elapsed() >= current_target_duration
         {

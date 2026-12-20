@@ -77,6 +77,9 @@ fn main() -> Result<()> {
                     println!("Active Period: {} {}", period.icon(), period.as_str());
                 }
                 println!("Paused: {}", state.paused);
+                if state.battery_paused {
+                    println!("Paused on Battery: true");
+                }
                 println!(
                     "Active Rotation Pool: {} wallpapers",
                     state.active_rotation_count
@@ -87,7 +90,7 @@ fn main() -> Result<()> {
                 if let Some(next) = &state.next_wallpaper {
                     println!("Next Wallpaper: {}", next.display());
                 }
-                if !state.paused {
+                if !state.paused && !state.battery_paused {
                     println!(
                         "Next Switch In: {} (cycle target: {})",
                         format_duration_human(state.remaining_secs()),
@@ -106,7 +109,8 @@ fn main() -> Result<()> {
 mod tests {
     use crate::config::{
         create_brightness_lut, extract_ron_path, format_cosmic_background_entry, format_time_hhmm,
-        FadeStyle, OrderMode, ScalingMode, SlideshowConfig, TimePeriod, TimeUnit, WallpaperSchedule,
+        is_on_battery_in_dir, FadeStyle, OrderMode, ScalingMode, SlideshowConfig, TimePeriod,
+        TimeUnit, WallpaperSchedule,
     };
     use crate::wayland::{
         alpha_multiplier, blend_center_expand_xrgb8888, blend_soft_wipe_xrgb8888, blend_xrgb8888,
@@ -129,6 +133,7 @@ mod tests {
             fade_duration_secs: 1.5,
             scaling_mode: crate::config::ScalingMode::Zoom,
             paused: false,
+            pause_on_battery: false,
             sync_cosmic_config: false,
             day_start_minutes: 7 * 60,
             night_start_minutes: 20 * 60,
@@ -433,6 +438,42 @@ mod tests {
         assert_eq!(parsed.wallpapers[0].schedule, WallpaperSchedule::Always);
         assert_eq!(parsed.wallpapers[0].brightness, -20);
         assert_eq!(parsed.fade_style, FadeStyle::Crossfade);
+        assert!(!parsed.pause_on_battery);
+    }
+
+    #[test]
+    fn test_battery_detection_sysfs() {
+        let base = std::env::temp_dir().join(format!(
+            "cws_battery_test_{}_{}",
+            std::process::id(),
+            crate::config::now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Empty (desktop) -> not on battery
+        assert!(!is_on_battery_in_dir(&base));
+
+        // Discharging peripheral (e.g. wireless mouse with scope=Device) -> ignored
+        let mouse = base.join("hidpp_battery_0");
+        std::fs::create_dir_all(&mouse).unwrap();
+        std::fs::write(mouse.join("type"), "Battery\n").unwrap();
+        std::fs::write(mouse.join("scope"), "Device\n").unwrap();
+        std::fs::write(mouse.join("status"), "Discharging\n").unwrap();
+        assert!(!is_on_battery_in_dir(&base));
+
+        // Charging laptop battery -> not on battery
+        let bat = base.join("BAT1");
+        std::fs::create_dir_all(&bat).unwrap();
+        std::fs::write(bat.join("type"), "Battery\n").unwrap();
+        std::fs::write(bat.join("status"), "Charging\n").unwrap();
+        assert!(!is_on_battery_in_dir(&base));
+
+        // Discharging laptop battery -> on battery!
+        std::fs::write(bat.join("status"), "Discharging\n").unwrap();
+        assert!(is_on_battery_in_dir(&base));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

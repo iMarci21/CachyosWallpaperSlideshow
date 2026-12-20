@@ -204,6 +204,7 @@ pub struct SlideshowConfig {
     pub fade_duration_secs: f32,
     pub scaling_mode: ScalingMode,
     pub paused: bool,
+    pub pause_on_battery: bool,
     pub sync_cosmic_config: bool,
     /// Local time in minutes from midnight when Day starts (default: 07:00 = 420)
     pub day_start_minutes: u16,
@@ -233,6 +234,7 @@ impl Default for SlideshowConfig {
             fade_duration_secs: 2.5,
             scaling_mode: ScalingMode::Zoom,
             paused: false,
+            pause_on_battery: false,
             sync_cosmic_config: true,
             day_start_minutes: 7 * 60,
             night_start_minutes: 20 * 60,
@@ -417,6 +419,39 @@ pub fn local_time_minutes() -> u16 {
 pub fn format_time_hhmm(minutes: u16) -> String {
     let m = minutes % 1440;
     format!("{:02}:{:02}", m / 60, m % 60)
+}
+
+/// Checks `/sys/class/power_supply` to determine whether the host is currently running on
+/// system battery power (`status == "Discharging"`). Ignores peripheral batteries (`scope == "Device"`).
+pub fn is_on_battery() -> bool {
+    is_on_battery_in_dir(Path::new("/sys/class/power_supply"))
+}
+
+pub fn is_on_battery_in_dir(power_supply_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(power_supply_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Ok(ps_type) = fs::read_to_string(dir.join("type")) else {
+            continue;
+        };
+        if !ps_type.trim().eq_ignore_ascii_case("battery") {
+            continue;
+        }
+        // Ignore peripheral device batteries (e.g. wireless mice, keyboards, styluses)
+        if let Ok(scope) = fs::read_to_string(dir.join("scope")) {
+            if scope.trim().eq_ignore_ascii_case("device") {
+                continue;
+            }
+        }
+        if let Ok(status) = fs::read_to_string(dir.join("status")) {
+            if status.trim().eq_ignore_ascii_case("discharging") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn is_supported_image(path: &Path) -> bool {
@@ -992,6 +1027,8 @@ pub struct DaemonState {
     pub pid: u32,
     pub running: bool,
     pub paused: bool,
+    #[serde(default)]
+    pub battery_paused: bool,
     pub current_wallpaper: Option<PathBuf>,
     pub next_wallpaper: Option<PathBuf>,
     pub cycle_started_unix_ms: u64,
@@ -1042,7 +1079,7 @@ impl DaemonState {
     }
 
     pub fn remaining_secs(&self) -> f64 {
-        if self.paused || self.cycle_duration_ms == 0 {
+        if self.paused || self.battery_paused || self.cycle_duration_ms == 0 {
             return 0.0;
         }
         let now = now_unix_ms();
