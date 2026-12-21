@@ -31,6 +31,7 @@ use smithay_client_toolkit::{
 use std::collections::HashMap;
 use std::fs;
 use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -1423,13 +1424,47 @@ pub struct WaylandRenderer {
     cosmic_sync: CosmicSyncWorker,
 }
 
+fn connect_wayland_display() -> Result<Connection> {
+    if let Ok(conn) = Connection::connect_to_env() {
+        return Ok(conn);
+    }
+
+    // Fallback for early systemd user autostart when `WAYLAND_DISPLAY` wasn't exported into the
+    // service environment yet (e.g. COSMIC uses `wayland-1` in `$XDG_RUNTIME_DIR`).
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let mut candidates: Vec<PathBuf> = fs::read_dir(&runtime_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("wayland-") && !n.ends_with(".lock"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        candidates.sort();
+        for sock_path in candidates {
+            if let Ok(stream) = UnixStream::connect(&sock_path) {
+                if let Ok(conn) = Connection::from_socket(stream) {
+                    return Ok(conn);
+                }
+            }
+        }
+    }
+
+    Connection::connect_to_env().context("Failed to connect to Wayland display")
+}
+
 impl WaylandRenderer {
     pub fn new(
         initial_scaling: ScalingMode,
         initial_wallpaper: Option<&Path>,
         initial_brightness: i32,
     ) -> Result<Self> {
-        let conn = Connection::connect_to_env().context("Failed to connect to Wayland display")?;
+        let conn = connect_wayland_display()?;
         let (globals, mut event_queue) =
             registry_queue_init(&conn).context("Failed to initialize Wayland registry")?;
         let qh = event_queue.handle();

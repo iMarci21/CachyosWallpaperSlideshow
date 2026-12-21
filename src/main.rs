@@ -108,9 +108,10 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::config::{
-        create_brightness_lut, extract_ron_path, format_cosmic_background_entry, format_time_hhmm,
-        is_on_battery_in_dir, FadeStyle, OrderMode, ScalingMode, SlideshowConfig, TimePeriod,
-        TimeUnit, WallpaperSchedule,
+        cleanup_rendered_wallpapers_in_dir, create_brightness_lut, extract_ron_path,
+        format_cosmic_background_entry, format_time_hhmm, is_on_battery_in_dir,
+        rendered_wallpaper_dir, DaemonState, FadeStyle, OrderMode, ScalingMode, SlideshowConfig,
+        TimePeriod, TimeUnit, WallpaperSchedule,
     };
     use crate::wayland::{
         alpha_multiplier, blend_center_expand_xrgb8888, blend_soft_wipe_xrgb8888, blend_xrgb8888,
@@ -498,5 +499,43 @@ mod tests {
             extract_ron_path(state_ron),
             Some(PathBuf::from("/home/user/wp.png"))
         );
+    }
+
+    #[test]
+    fn test_persistent_rendered_wallpaper_dir_and_cleanup() {
+        // Rendered wallpapers must live in persistent cache (not ephemeral $XDG_RUNTIME_DIR)
+        // so cosmic-greeter-daemon can still read them on the login screen after reboot.
+        let rdir = rendered_wallpaper_dir();
+        let runtime_dir = DaemonState::runtime_dir();
+        if dirs::cache_dir().is_some() {
+            assert!(
+                !rdir.starts_with(&runtime_dir),
+                "rendered_wallpaper_dir ({}) must not be inside ephemeral runtime_dir ({})",
+                rdir.display(),
+                runtime_dir.display()
+            );
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cws_cleanup_test_{}_{}",
+            std::process::id(),
+            crate::config::now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let keep = tmp.join("rendered_wallpaper_1_2.png");
+        let stale = tmp.join("rendered_wallpaper_1_1.png");
+        let unrelated = tmp.join("other_file.png");
+        std::fs::write(&keep, b"new").unwrap();
+        std::fs::write(&stale, b"old").unwrap();
+        std::fs::write(&unrelated, b"keep").unwrap();
+
+        cleanup_rendered_wallpapers_in_dir(&tmp, &keep);
+        assert!(keep.exists());
+        assert!(!stale.exists());
+        assert!(unrelated.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

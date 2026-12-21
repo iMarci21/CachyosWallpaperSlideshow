@@ -1,7 +1,7 @@
 use crate::config::{
     cleanup_old_rendered_wallpapers, current_cosmic_wallpaper, ensure_cosmic_background_synced,
-    is_on_battery, now_unix_ms, resolve_wallpaper_for_cosmic, sync_cosmic_background_file,
-    DaemonState, IpcCommand, OrderMode, SlideshowConfig, TimePeriod,
+    is_on_battery, now_unix_ms, persist_ephemeral_rendered_wallpaper, resolve_wallpaper_for_cosmic,
+    sync_cosmic_background_file, DaemonState, IpcCommand, OrderMode, SlideshowConfig, TimePeriod,
 };
 use crate::wayland::{DecodedWallpaper, WaylandRenderer};
 use anyhow::{Context, Result};
@@ -405,7 +405,7 @@ pub fn set_systemd_autostart(enable: bool) -> Result<()> {
              Restart=on-failure\n\
              RestartSec=3\n\n\
              [Install]\n\
-             WantedBy=graphical-session.target default.target\n",
+             WantedBy=graphical-session.target\n",
             exe.display()
         );
         fs::write(&service_path, unit)?;
@@ -578,7 +578,19 @@ pub fn run_daemon() -> Result<()> {
             state.transitioning = false;
         }
     } else if let Some(existing) = existing_cosmic_wp {
-        playlist.force_current(existing);
+        // Migrate any legacy ephemeral `/run/user/...` rendered wallpaper into persistent
+        // `~/.cache/cachyos-wallpaper-slideshow` so `cosmic-greeter` can display it after reboot.
+        if let Some(persisted) = persist_ephemeral_rendered_wallpaper(&existing) {
+            if config.sync_cosmic_config {
+                let _ = sync_cosmic_background_file(&persisted, config.scaling_mode);
+            }
+            cleanup_old_rendered_wallpapers(&persisted);
+            state.current_wallpaper = Some(persisted.clone());
+            active_cosmic_path = Some(persisted.clone());
+            playlist.force_current(persisted);
+        } else {
+            playlist.force_current(existing);
+        }
     }
 
     // Immediately pre-decode the next scheduled wallpaper in the background
@@ -850,12 +862,30 @@ pub fn run_daemon() -> Result<()> {
         }
 
         // Check every second:
-        // 1. Whether battery power status changed (for Pause Timer on Battery)
-        // 2. Whether local clock crossed between Day and Night
-        // 3. Whether COSMIC's active background config drifted (e.g. theme bundle switch or
+        // 1. Lazily attach WaylandRenderer if early login autostart beat the compositor socket
+        // 2. Whether battery power status changed (for Pause Timer on Battery)
+        // 3. Whether local clock crossed between Day and Night
+        // 4. Whether COSMIC's active background config drifted (e.g. theme bundle switch or
         //    COSMIC Settings overwrite) while our daemon is active, and re-assert our wallpaper.
         if last_period_check.elapsed() >= Duration::from_secs(1) {
             last_period_check = Instant::now();
+
+            if renderer.is_none() {
+                let curr_wp = state.current_wallpaper.as_deref();
+                let curr_b = curr_wp
+                    .map(|p| config.wallpaper_brightness(p))
+                    .unwrap_or(last_applied_brightness);
+                if let Ok(r) = WaylandRenderer::new(config.scaling_mode, curr_wp, curr_b) {
+                    state.backend_info = r.backend_info();
+                    renderer = Some(r);
+                    preloader.prefetch(
+                        playlist.planned_next.as_deref(),
+                        renderer_max_dims(&renderer),
+                    );
+                    state.save();
+                }
+            }
+
             let new_battery_paused = config.pause_on_battery && is_on_battery();
             if new_battery_paused != battery_paused {
                 let resumed_from_battery = battery_paused && !new_battery_paused;

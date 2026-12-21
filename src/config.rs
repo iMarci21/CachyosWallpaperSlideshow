@@ -712,6 +712,7 @@ pub fn discover_cosmic_wallpapers() -> Vec<PathBuf> {
 
     // 2. Check active, Dark, Light, and legacy COSMIC background configs
     let runtime_dir = DaemonState::runtime_dir();
+    let cache_rendered_dir = rendered_wallpaper_dir();
     let mut candidates = Vec::new();
     if let Some(p) = current_cosmic_wallpaper() {
         candidates.push(p);
@@ -722,7 +723,8 @@ pub fn discover_cosmic_wallpapers() -> Vec<PathBuf> {
         }
     }
     for p in candidates {
-        if !p.starts_with(&runtime_dir) && !found.contains(&p) {
+        if !p.starts_with(&runtime_dir) && !p.starts_with(&cache_rendered_dir) && !found.contains(&p)
+        {
             found.push(p);
         }
     }
@@ -845,18 +847,56 @@ pub fn create_brightness_lut(brightness: i32) -> [u8; 256] {
     lut
 }
 
+/// Persistent directory (`$XDG_CACHE_HOME/cachyos-wallpaper-slideshow`) for brightness-adjusted
+/// wallpapers handed to `cosmic-bg`. Storing these in `~/.cache` instead of ephemeral
+/// `$XDG_RUNTIME_DIR` ensures `cosmic-greeter-daemon` can still read the last active wallpaper
+/// from `~/.local/state/cosmic/com.system76.CosmicBackground/v1/wallpapers` on the login screen
+/// after a reboot.
+pub fn rendered_wallpaper_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("cachyos-wallpaper-slideshow")
+}
+
+/// If `path` is a legacy ephemeral rendered wallpaper inside `$XDG_RUNTIME_DIR`, copies it
+/// atomically into persistent [`rendered_wallpaper_dir`] so it survives reboots for the login
+/// screen greeter.
+pub fn persist_ephemeral_rendered_wallpaper(path: &Path) -> Option<PathBuf> {
+    let legacy_dir = DaemonState::runtime_dir().join("cachyos-wallpaper-slideshow");
+    if !path.starts_with(&legacy_dir) || !path.is_file() {
+        return None;
+    }
+    let target_dir = rendered_wallpaper_dir();
+    fs::create_dir_all(&target_dir).ok()?;
+    let seq = RENDERED_WALLPAPER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let target_path = target_dir.join(format!(
+        "rendered_wallpaper_{}_{}.png",
+        std::process::id(),
+        seq
+    ));
+    let tmp_path = target_dir.join(format!(
+        ".rendered_wallpaper_{}_{}.png.tmp",
+        std::process::id(),
+        seq
+    ));
+    fs::copy(path, &tmp_path).ok()?;
+    fs::rename(&tmp_path, &target_path).ok()?;
+    Some(target_path)
+}
+
 /// Writes an already-decoded, display-capped RGB8 image with brightness LUT applied into a
-/// unique tmpfs PNG in `$XDG_RUNTIME_DIR` using fast PNG encoding (~20–40ms instead of seconds).
+/// unique persistent PNG in `$XDG_CACHE_HOME/cachyos-wallpaper-slideshow` using fast PNG encoding
+/// (~20–40ms) so both `cosmic-bg` and `cosmic-greeter` (after reboot) can display it.
 pub fn write_brightness_adjusted_rgb_for_cosmic(
     rgb: &[u8],
     width: u32,
     height: u32,
     brightness: i32,
 ) -> Result<PathBuf> {
-    let runtime_dir = DaemonState::runtime_dir().join("cachyos-wallpaper-slideshow");
-    fs::create_dir_all(&runtime_dir)?;
+    let out_dir = rendered_wallpaper_dir();
+    fs::create_dir_all(&out_dir)?;
     let seq = RENDERED_WALLPAPER_SEQ.fetch_add(1, Ordering::Relaxed);
-    let rendered_path = runtime_dir.join(format!(
+    let rendered_path = out_dir.join(format!(
         "rendered_wallpaper_{}_{}.png",
         std::process::id(),
         seq
@@ -873,7 +913,7 @@ pub fn write_brightness_adjusted_rgb_for_cosmic(
             dst[2] = lut[src[2] as usize];
         });
 
-    let tmp_path = runtime_dir.join(format!(
+    let tmp_path = out_dir.join(format!(
         ".rendered_wallpaper_{}_{}.png.tmp",
         std::process::id(),
         seq
@@ -892,9 +932,9 @@ pub fn write_brightness_adjusted_rgb_for_cosmic(
 
 /// Resolves the file path to give to `cosmic-bg`.
 /// If brightness is 0%, returns the canonical original file path directly with zero extra files.
-/// If brightness is not 0%, renders the adjusted image into a unique tmpfs RAM file in
-/// `$XDG_RUNTIME_DIR` so `cosmic-bg` always sees a fresh path and never skips reload via
-/// `config == self.config` or races with an in-place overwrite.
+/// If brightness is not 0%, renders the adjusted image into a unique persistent PNG in
+/// `$XDG_CACHE_HOME/cachyos-wallpaper-slideshow` so `cosmic-bg` always sees a fresh path and
+/// `cosmic-greeter` can still load it on the login screen after reboot.
 pub fn resolve_wallpaper_for_cosmic(original_path: &Path, brightness: i32) -> Result<PathBuf> {
     if brightness == 0 {
         return Ok(fs::canonicalize(original_path).unwrap_or_else(|_| original_path.to_path_buf()));
@@ -906,17 +946,26 @@ pub fn resolve_wallpaper_for_cosmic(original_path: &Path, brightness: i32) -> Re
             original_path.display()
         )
     })?;
+    // Cap oversized photos (e.g. 50–200 MP JPEGs) to 4K-class dimensions so fallback renders
+    // stay fast and well within D-Bus / cosmic-greeter size limits (~5–12 MB instead of 100+ MB).
+    let (src_w, src_h) = (img.width(), img.height());
+    let cap_scale = (3840.0 / src_w.max(1) as f64).max(2160.0 / src_h.max(1) as f64);
+    let img = if cap_scale < 0.99 {
+        let nw = ((src_w as f64 * cap_scale).round() as u32).max(1);
+        let nh = ((src_h as f64 * cap_scale).round() as u32).max(1);
+        img.resize_exact(nw, nh, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
     let rgb = img.to_rgb8();
     let (w, h) = rgb.dimensions();
     write_brightness_adjusted_rgb_for_cosmic(rgb.as_raw(), w, h, brightness)
 }
 
-/// Removes stale brightness-adjusted tmpfs files in `$XDG_RUNTIME_DIR` after `cosmic-bg`
-/// has committed `keep_path`.
-pub fn cleanup_old_rendered_wallpapers(keep_path: &Path) {
-    let runtime_dir = DaemonState::runtime_dir().join("cachyos-wallpaper-slideshow");
+/// Removes stale brightness-adjusted PNGs in `dir` while keeping `keep_path`.
+pub fn cleanup_rendered_wallpapers_in_dir(dir: &Path, keep_path: &Path) {
     let keep_canon = fs::canonicalize(keep_path).unwrap_or_else(|_| keep_path.to_path_buf());
-    let Ok(entries) = fs::read_dir(&runtime_dir) else {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -931,6 +980,14 @@ pub fn cleanup_old_rendered_wallpapers(keep_path: &Path) {
             }
         }
     }
+}
+
+/// Removes stale brightness-adjusted rendered PNGs in both the persistent cache directory and
+/// the legacy `$XDG_RUNTIME_DIR` folder after `cosmic-bg` has committed `keep_path`.
+pub fn cleanup_old_rendered_wallpapers(keep_path: &Path) {
+    cleanup_rendered_wallpapers_in_dir(&rendered_wallpaper_dir(), keep_path);
+    let legacy_runtime_dir = DaemonState::runtime_dir().join("cachyos-wallpaper-slideshow");
+    cleanup_rendered_wallpapers_in_dir(&legacy_runtime_dir, keep_path);
 }
 
 /// Returns the path to `cosmic-bg`'s state file (`~/.local/state/cosmic/com.system76.CosmicBackground/v1/wallpapers`),
