@@ -524,16 +524,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
-        let keep = tmp.join("rendered_wallpaper_1_2.png");
-        let stale = tmp.join("rendered_wallpaper_1_1.png");
+        let keep = tmp.join("rendered_wallpaper_1_2.jpg");
+        let stale_png = tmp.join("rendered_wallpaper_1_1.png");
+        let stale_jpg = tmp.join("rendered_wallpaper_1_0.jpg");
         let unrelated = tmp.join("other_file.png");
         std::fs::write(&keep, b"new").unwrap();
-        std::fs::write(&stale, b"old").unwrap();
+        std::fs::write(&stale_png, b"old_png").unwrap();
+        std::fs::write(&stale_jpg, b"old_jpg").unwrap();
         std::fs::write(&unrelated, b"keep").unwrap();
 
         cleanup_rendered_wallpapers_in_dir(&tmp, &keep);
         assert!(keep.exists());
-        assert!(!stale.exists());
+        assert!(!stale_png.exists());
+        assert!(!stale_jpg.exists());
         assert!(unrelated.exists());
 
         let _ = std::fs::remove_dir_all(&tmp);

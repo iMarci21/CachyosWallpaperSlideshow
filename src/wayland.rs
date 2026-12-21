@@ -1,6 +1,7 @@
 use crate::config::{
     cosmic_bg_state_wallpapers_path, create_brightness_lut, sync_cosmic_background_file,
     wait_for_cosmic_bg_commit, write_brightness_adjusted_rgb_for_cosmic, FadeStyle, ScalingMode,
+    DIRECT_COSMIC_MAX_BYTES,
 };
 use anyhow::{Context, Result};
 use image::DynamicImage;
@@ -940,16 +941,30 @@ impl WaylandLayerState {
 
         for output in self.output_state.outputs() {
             if let Some(info) = self.output_state.info(&output) {
+                let mut found_current_mode = false;
                 for mode in &info.modes {
                     if mode.current {
-                        max_w = max_w.max(mode.dimensions.0.max(1) as u32);
-                        max_h = max_h.max(mode.dimensions.1.max(1) as u32);
+                        let (mw, mh) = match info.transform {
+                            wl_output::Transform::_90
+                            | wl_output::Transform::_270
+                            | wl_output::Transform::Flipped90
+                            | wl_output::Transform::Flipped270 => (mode.dimensions.1, mode.dimensions.0),
+                            _ => (mode.dimensions.0, mode.dimensions.1),
+                        };
+                        max_w = max_w.max(mw.max(1) as u32);
+                        max_h = max_h.max(mh.max(1) as u32);
+                        found_current_mode = true;
                     }
                 }
-                if let Some((lw, lh)) = info.logical_size {
-                    let s = info.scale_factor.max(1) as u32;
-                    max_w = max_w.max((lw.max(1) as u32) * s);
-                    max_h = max_h.max((lh.max(1) as u32) * s);
+                // Only fall back to `logical_size * integer scale_factor` when no current mode
+                // is advertised, because integer scale overshoots fractional-scaled displays
+                // (e.g. 175% scale rounds up to 2x: 1646x1029 * 2 = 3292x2058 vs real 2880x1800).
+                if !found_current_mode {
+                    if let Some((lw, lh)) = info.logical_size {
+                        let s = info.scale_factor.max(1) as u32;
+                        max_w = max_w.max((lw.max(1) as u32) * s);
+                        max_h = max_h.max((lh.max(1) as u32) * s);
+                    }
                 }
             }
         }
@@ -1748,7 +1763,17 @@ fn resolve_cosmic_path_fast(
     brightness: i32,
 ) -> PathBuf {
     if brightness == 0 {
-        return fs::canonicalize(original_path).unwrap_or_else(|_| original_path.to_path_buf());
+        let small_enough = fs::metadata(original_path)
+            .map(|m| m.len() <= DIRECT_COSMIC_MAX_BYTES)
+            .unwrap_or(false);
+        let dims_ok = image::image_dimensions(original_path)
+            .map(|(w, h)| {
+                w <= decoded.width.saturating_add(64) && h <= decoded.height.saturating_add(64)
+            })
+            .unwrap_or(false);
+        if small_enough && dims_ok {
+            return fs::canonicalize(original_path).unwrap_or_else(|_| original_path.to_path_buf());
+        }
     }
     match write_brightness_adjusted_rgb_for_cosmic(
         &decoded.rgb,
@@ -1758,7 +1783,7 @@ fn resolve_cosmic_path_fast(
     ) {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("Failed to render brightness-adjusted wallpaper for cosmic: {err:#}");
+            eprintln!("Failed to render cached wallpaper for cosmic: {err:#}");
             fs::canonicalize(original_path).unwrap_or_else(|_| original_path.to_path_buf())
         }
     }

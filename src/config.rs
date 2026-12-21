@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::codecs::jpeg::JpegEncoder;
 use image::{ColorType, ImageEncoder};
 use rand::Rng;
 use rayon::prelude::*;
@@ -884,9 +884,19 @@ pub fn persist_ephemeral_rendered_wallpaper(path: &Path) -> Option<PathBuf> {
     Some(target_path)
 }
 
-/// Writes an already-decoded, display-capped RGB8 image with brightness LUT applied into a
-/// unique persistent PNG in `$XDG_CACHE_HOME/cachyos-wallpaper-slideshow` using fast PNG encoding
-/// (~20–40ms) so both `cosmic-bg` and `cosmic-greeter` (after reboot) can display it.
+/// Maximum file size (2 MB) for handing an unmodified `brightness == 0` wallpaper directly
+/// to `cosmic-bg` / `cosmic-greeter-daemon`. Larger files (e.g. 10–35 MB smartphone JPEGs or
+/// uncompressed PNGs) are cached as a fast display-sized q=92 JPEG (~0.8–1.2 MB) so D-Bus
+/// transfer to `cosmic-greeter` and login decoding by `cosmic-bg` take ~15ms instead of seconds.
+pub const DIRECT_COSMIC_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Writes an already-decoded, display-capped RGB8 image (optionally with brightness LUT applied)
+/// into a unique persistent high-quality JPEG (`quality = 92`, typically ~0.8–1.2 MB) in
+/// `$XDG_CACHE_HOME/cachyos-wallpaper-slideshow`.
+///
+/// Using compact display-sized JPEG instead of a 20+ MB PNG cuts `cosmic-greeter-daemon`'s
+/// D-Bus transfer and `cosmic-bg`'s startup decode by ~20–25×, eliminating multi-second grey
+/// screens on boot and login.
 pub fn write_brightness_adjusted_rgb_for_cosmic(
     rgb: &[u8],
     width: u32,
@@ -897,33 +907,38 @@ pub fn write_brightness_adjusted_rgb_for_cosmic(
     fs::create_dir_all(&out_dir)?;
     let seq = RENDERED_WALLPAPER_SEQ.fetch_add(1, Ordering::Relaxed);
     let rendered_path = out_dir.join(format!(
-        "rendered_wallpaper_{}_{}.png",
+        "rendered_wallpaper_{}_{}.jpg",
         std::process::id(),
         seq
     ));
 
-    let lut = create_brightness_lut(brightness);
-    let mut adjusted = vec![0u8; rgb.len()];
-    adjusted
-        .par_chunks_exact_mut(3)
-        .zip(rgb.par_chunks_exact(3))
-        .for_each(|(dst, src)| {
-            dst[0] = lut[src[0] as usize];
-            dst[1] = lut[src[1] as usize];
-            dst[2] = lut[src[2] as usize];
-        });
+    let adjusted_buf: Option<Vec<u8>> = if brightness == 0 {
+        None
+    } else {
+        let lut = create_brightness_lut(brightness);
+        let mut adjusted = vec![0u8; rgb.len()];
+        adjusted
+            .par_chunks_exact_mut(3)
+            .zip(rgb.par_chunks_exact(3))
+            .for_each(|(dst, src)| {
+                dst[0] = lut[src[0] as usize];
+                dst[1] = lut[src[1] as usize];
+                dst[2] = lut[src[2] as usize];
+            });
+        Some(adjusted)
+    };
+    let pixels = adjusted_buf.as_deref().unwrap_or(rgb);
 
     let tmp_path = out_dir.join(format!(
-        ".rendered_wallpaper_{}_{}.png.tmp",
+        ".rendered_wallpaper_{}_{}.jpg.tmp",
         std::process::id(),
         seq
     ));
     {
         let file = fs::File::create(&tmp_path)?;
         let writer = BufWriter::with_capacity(256 * 1024, file);
-        let encoder =
-            PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::NoFilter);
-        encoder.write_image(&adjusted, width, height, ColorType::Rgb8.into())?;
+        let encoder = JpegEncoder::new_with_quality(writer, 92);
+        encoder.write_image(pixels, width, height, ColorType::Rgb8.into())?;
     }
     fs::rename(&tmp_path, &rendered_path)?;
 
@@ -931,13 +946,23 @@ pub fn write_brightness_adjusted_rgb_for_cosmic(
 }
 
 /// Resolves the file path to give to `cosmic-bg`.
-/// If brightness is 0%, returns the canonical original file path directly with zero extra files.
-/// If brightness is not 0%, renders the adjusted image into a unique persistent PNG in
-/// `$XDG_CACHE_HOME/cachyos-wallpaper-slideshow` so `cosmic-bg` always sees a fresh path and
-/// `cosmic-greeter` can still load it on the login screen after reboot.
+/// If brightness is 0% and the original file is already compact (`<= 2 MB` and `<= 3840x2160`),
+/// returns the canonical original file path directly with zero extra files.
+/// Otherwise, renders a fast display-sized q=92 JPEG in `$XDG_CACHE_HOME/cachyos-wallpaper-slideshow`
+/// so `cosmic-bg` always sees a fresh path and `cosmic-greeter` loads instantaneously after reboot.
 pub fn resolve_wallpaper_for_cosmic(original_path: &Path, brightness: i32) -> Result<PathBuf> {
     if brightness == 0 {
-        return Ok(fs::canonicalize(original_path).unwrap_or_else(|_| original_path.to_path_buf()));
+        let small_enough = fs::metadata(original_path)
+            .map(|m| m.len() <= DIRECT_COSMIC_MAX_BYTES)
+            .unwrap_or(false);
+        let dims_ok = image::image_dimensions(original_path)
+            .map(|(w, h)| w <= 3840 && h <= 2160)
+            .unwrap_or(false);
+        if small_enough && dims_ok {
+            return Ok(
+                fs::canonicalize(original_path).unwrap_or_else(|_| original_path.to_path_buf())
+            );
+        }
     }
 
     let img = image::open(original_path).with_context(|| {
@@ -947,7 +972,7 @@ pub fn resolve_wallpaper_for_cosmic(original_path: &Path, brightness: i32) -> Re
         )
     })?;
     // Cap oversized photos (e.g. 50–200 MP JPEGs) to 4K-class dimensions so fallback renders
-    // stay fast and well within D-Bus / cosmic-greeter size limits (~5–12 MB instead of 100+ MB).
+    // stay fast and tiny (~0.8–1.5 MB) for cosmic-greeter D-Bus transfer and cosmic-bg startup.
     let (src_w, src_h) = (img.width(), img.height());
     let cap_scale = (3840.0 / src_w.max(1) as f64).max(2160.0 / src_h.max(1) as f64);
     let img = if cap_scale < 0.99 {
@@ -962,7 +987,7 @@ pub fn resolve_wallpaper_for_cosmic(original_path: &Path, brightness: i32) -> Re
     write_brightness_adjusted_rgb_for_cosmic(rgb.as_raw(), w, h, brightness)
 }
 
-/// Removes stale brightness-adjusted PNGs in `dir` while keeping `keep_path`.
+/// Removes stale rendered wallpapers (`.jpg` and legacy `.png`) in `dir` while keeping `keep_path`.
 pub fn cleanup_rendered_wallpapers_in_dir(dir: &Path, keep_path: &Path) {
     let keep_canon = fs::canonicalize(keep_path).unwrap_or_else(|_| keep_path.to_path_buf());
     let Ok(entries) = fs::read_dir(dir) else {
@@ -973,7 +998,9 @@ pub fn cleanup_rendered_wallpapers_in_dir(dir: &Path, keep_path: &Path) {
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with("rendered_wallpaper") && name.ends_with(".png") {
+        if name.starts_with("rendered_wallpaper")
+            && (name.ends_with(".jpg") || name.ends_with(".png"))
+        {
             let p_canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
             if p_canon != keep_canon {
                 let _ = fs::remove_file(&p);
