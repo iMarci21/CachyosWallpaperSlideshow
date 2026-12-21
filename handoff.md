@@ -1,9 +1,9 @@
 # CachyOS Wallpaper Slideshow — Technical Handoff
 
-> **Last updated:** 2026-12-20  
+> **Last updated:** 2026-12-22  
 > **Project root:** `/home/marci/Documents/Projects/CachyosWallpaperSlideshow`  
 > **Binary:** `target/release/cachyos-wallpaper-slideshow` (symlinked at `~/.local/bin/cachyos-wallpaper-slideshow`)  
-> **Status:** Clean release build, 11/11 unit tests passing, verified live on COSMIC 1.12 (`cosmic-comp` / `cosmic-bg` 1.12.0).
+> **Status:** Clean release build, 12/12 unit tests passing, verified live on COSMIC 1.12 (`cosmic-comp` / `cosmic-bg` 1.12.0).
 
 ---
 
@@ -93,10 +93,10 @@ COSMIC 1.12 (`cosmic-bg 1.12.0`) introduced major background config changes that
 3. **RON `Entry` format (`format_cosmic_background_entry`)**:
    - Writes `transition_duration: 0`, `rotation_frequency: 0`, `filter_by_theme: false`, `filter_method: Lanczos`, `sampling_method: Alphanumeric`.
    - `ScalingMode::Fit` writes `Fit((0.055, 0.063, 0.086))` (matching `WaylandRenderer`'s `rgb(14, 16, 22)` letterbox background).
-4. **Unique tmpfs paths for brightness-adjusted wallpapers**:
-   - `cosmic-bg` skips reloading if the `source: Path(...)` string hasn't changed.
-   - `write_brightness_adjusted_rgb_for_cosmic` writes to `$XDG_RUNTIME_DIR/cachyos-wallpaper-slideshow/rendered_wallpaper_<pid>_<seq>.png` using `PngEncoder::new_with_quality(..., CompressionType::Fast, FilterType::NoFilter)` with `BufWriter` (~20–40 ms on display-capped RGB8).
-   - `cleanup_old_rendered_wallpapers` deletes stale rendered files after each transition.
+4. **Persistent cache paths for brightness-adjusted wallpapers & `cosmic-greeter` login screen**:
+   - `cosmic-bg` skips reloading if the `source: Path(...)` string hasn't changed, and `cosmic-greeter-daemon` (running as `root` on the login screen after reboot) reads the last wallpaper path from `~/.local/state/cosmic/com.system76.CosmicBackground/v1/wallpapers`.
+   - `write_brightness_adjusted_rgb_for_cosmic` writes to persistent `$XDG_CACHE_HOME/cachyos-wallpaper-slideshow/rendered_wallpaper_<pid>_<seq>.png` (NOT ephemeral `$XDG_RUNTIME_DIR` tmpfs, which gets wiped on reboot!) using `PngEncoder::new_with_quality(..., CompressionType::Fast, FilterType::NoFilter)` with `BufWriter` (~20–40 ms on display-capped RGB8).
+   - `cleanup_old_rendered_wallpapers` deletes stale rendered files in both `~/.cache` and legacy `$XDG_RUNTIME_DIR` after each transition, leaving only the single active wallpaper on disk.
 5. **Commit detection (`wait_for_cosmic_bg_commit`)**:
    - Polls `~/.local/state/cosmic/com.system76.CosmicBackground/v1/wallpapers` for mtime advancement and matching canonical path (up to 8 s) before unmapping `Layer::Bottom`, preventing any flicker or reversion during `cosmic-bg`'s decode.
 6. **1-second active ownership guard (`daemon.rs`)**:
@@ -126,7 +126,7 @@ COSMIC 1.12 (`cosmic-bg 1.12.0`) introduced major background config changes that
 | `~/.config/cachyos-wallpaper-slideshow/config.json` | Persistent `SlideshowConfig` (wallpaper entries with `path`, `enabled`, `brightness`, `schedule`; `interval_value`/`unit`, `randomize_interval`, `jitter_value`, `order_mode`, `fade_style` (`Crossfade` | `CenterExpand` | `SoftWipe` | `Random`), `fade_duration_secs`, `scaling_mode`, `paused`, `pause_on_battery`, `sync_cosmic_config`, `day_start_minutes`, `night_start_minutes`). |
 | `$XDG_RUNTIME_DIR/cachyos-wallpaper-slideshow.sock` | Unix domain socket accepting JSON-serialized `IpcCommand` (`Next`, `Prev`, `TogglePause`, `Reload`, `SetWallpaper(PathBuf)`, `Stop`). |
 | `$XDG_RUNTIME_DIR/cachyos-wallpaper-slideshow-state.json` | Live `DaemonState` polled by CLI `status` and GUI (`pid`, `running`, `paused`, `battery_paused`, `current_wallpaper`, `next_wallpaper`, `cycle_started_unix_ms`, `cycle_duration_ms`, `active_rotation_count`, `active_period`, `transitioning`, `backend_info`). |
-| `$XDG_RUNTIME_DIR/cachyos-wallpaper-slideshow/rendered_wallpaper_<pid>_<seq>.png` | Temporary brightness-adjusted PNG handed to `cosmic-bg` (cleaned up automatically). |
+| `$XDG_CACHE_HOME/cachyos-wallpaper-slideshow/rendered_wallpaper_<pid>_<seq>.png` | Persistent brightness-adjusted PNG handed to `cosmic-bg` and read by `cosmic-greeter-daemon` on the login screen after reboot (stale files cleaned up automatically). |
 | `~/.config/systemd/user/cachyos-wallpaper-slideshow.service` | Optional systemd user service managed via GUI autostart toggle (`set_systemd_autostart`). |
 
 ---
@@ -134,9 +134,9 @@ COSMIC 1.12 (`cosmic-bg 1.12.0`) introduced major background config changes that
 ## 4. Build, Test & Benchmark Reference
 
 ```bash
-# Run unit tests (11 tests covering interval jitter, smoothstep/smootherstep, center-expand radial fade,
+# Run unit tests (12 tests covering interval jitter, smoothstep/smootherstep, center-expand radial fade,
 # soft directional wipe, random fade resolution, alpha_multiplier, DecodedWallpaper downscale/XRGB/Zoom/Fit/Stretch/brightness,
-# brightness LUT, Day/Night boundaries, sysfs battery detection, and COSMIC 1.12 RON formatting)
+# brightness LUT, Day/Night boundaries, sysfs battery detection, persistent cache cleanup, and COSMIC 1.12 RON formatting)
 cargo test
 
 # Build release binary (used directly via ~/.local/bin/cachyos-wallpaper-slideshow symlink)
