@@ -118,6 +118,8 @@ pub struct SlideshowApp {
     status_toast: Option<(String, Instant)>,
     daemon_state: Option<DaemonState>,
     last_state_poll: Instant,
+    transition_started_at: Option<Instant>,
+    transition_wp: Option<PathBuf>,
     on_battery: bool,
     last_power_poll: Instant,
     systemd_autostart: bool,
@@ -159,6 +161,8 @@ impl SlideshowApp {
             status_toast: None,
             daemon_state: initial_state,
             last_state_poll: Instant::now() - Duration::from_secs(5),
+            transition_started_at: None,
+            transition_wp: None,
             on_battery: is_on_battery(),
             last_power_poll: Instant::now(),
             systemd_autostart: is_systemd_autostart_enabled(),
@@ -636,7 +640,7 @@ impl SlideshowApp {
         ui: &mut egui::Ui,
         progress: f32,
         color: Color32,
-        animating: bool,
+        leading_glow: bool,
     ) {
         let w = ui.available_width().max(60.0);
         let h = 5.0_f32;
@@ -644,16 +648,25 @@ impl SlideshowApp {
         let painter = ui.painter();
         painter.rect_filled(rect, CornerRadius::same(3), palette::INSET);
 
-        if animating {
-            let t = (ui.input(|i| i.time) as f32 * 0.9) % 1.0;
-            let bar_w = rect.width() * 0.35;
-            let x0 = rect.left() + (rect.width() - bar_w) * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
-            let fill = egui::Rect::from_min_size(egui::pos2(x0, rect.top()), Vec2::new(bar_w, h));
-            painter.rect_filled(fill, CornerRadius::same(3), color);
-        } else if progress > 0.005 {
-            let fill_w = (rect.width() * progress.clamp(0.0, 1.0)).max(6.0);
+        let p = progress.clamp(0.0, 1.0);
+        if p > 0.002 {
+            let fill_w = (rect.width() * p).max(5.0);
             let fill = egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, h));
             painter.rect_filled(fill, CornerRadius::same(3), color);
+
+            // Subtle bright leading edge while actively transitioning for crisp 120 Hz motion feel
+            if leading_glow && p < 0.995 {
+                let tip_w = 18.0_f32.min(fill_w);
+                let tip = egui::Rect::from_min_size(
+                    egui::pos2(fill.right() - tip_w, rect.top()),
+                    Vec2::new(tip_w, h),
+                );
+                painter.rect_filled(
+                    tip,
+                    CornerRadius::same(3),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 65),
+                );
+            }
         }
     }
 
@@ -1088,14 +1101,7 @@ impl SlideshowApp {
                     ui.painter().rect_stroke(
                         t_rect,
                         CornerRadius::same(7),
-                        Stroke::new(
-                            if is_skipping { 1.6_f32 } else { 1.0_f32 },
-                            if is_skipping {
-                                palette::ACCENT
-                            } else {
-                                palette::BORDER_STRONG
-                            },
-                        ),
+                        Stroke::new(1.0_f32, palette::BORDER),
                         egui::StrokeKind::Inside,
                     );
                     if t_resp.hovered() {
@@ -1161,7 +1167,18 @@ impl SlideshowApp {
                 // Countdown label + sleek thin progress bar
                 let rem = state.remaining_secs();
                 let total_cycle = state.cycle_duration_ms as f64 / 1000.0;
-                let prog = if state.paused || state.battery_paused {
+                let prog = if state.transitioning {
+                    let fade_secs = self.config.fade_duration_secs.max(0.2);
+                    let elapsed = self
+                        .transition_started_at
+                        .map(|t| t.elapsed().as_secs_f32())
+                        .unwrap_or(0.0);
+                    let raw = (elapsed / fade_secs).clamp(0.0, 1.0);
+                    // Smooth quintic easing synchronized with the desktop crossfade
+                    raw * raw * raw * (raw * (raw * 6.0 - 15.0) + 10.0)
+                } else if is_skipping {
+                    0.12
+                } else if state.paused || state.battery_paused {
                     0.0
                 } else {
                     state.progress_fraction()
@@ -1228,12 +1245,7 @@ impl SlideshowApp {
                     }
                 });
                 ui.add_space(4.0);
-                Self::render_thin_progress(
-                    ui,
-                    prog,
-                    bar_col,
-                    state.transitioning || is_skipping,
-                );
+                Self::render_thin_progress(ui, prog, bar_col, state.transitioning);
 
                 ui.add_space(10.0);
 
@@ -2258,18 +2270,16 @@ impl SlideshowApp {
                                         && !self.inspector_dismissed;
                                 let file_exists = item.path.is_file();
 
-                                let border_col = if is_queued_target {
-                                    palette::ACCENT
-                                } else if is_active {
+                                let border_col = if is_active {
                                     palette::LIVE
                                 } else if is_inspected {
-                                    palette::ACCENT
+                                    palette::BORDER_STRONG
                                 } else if item.enabled {
                                     palette::BORDER_STRONG
                                 } else {
                                     palette::BORDER
                                 };
-                                let border_w = if is_active || is_queued_target || is_inspected {
+                                let border_w = if is_active {
                                     1.8_f32
                                 } else {
                                     1.0_f32
@@ -2854,6 +2864,22 @@ impl eframe::App for SlideshowApp {
         if self.last_state_poll.elapsed() >= poll_interval {
             self.daemon_state = DaemonState::load();
             self.last_state_poll = Instant::now();
+            if let Some(state) = &self.daemon_state {
+                if state.transitioning {
+                    if self.transition_started_at.is_none()
+                        || self.transition_wp != state.current_wallpaper
+                    {
+                        self.transition_started_at = Some(Instant::now());
+                        self.transition_wp = state.current_wallpaper.clone();
+                    }
+                } else {
+                    self.transition_started_at = None;
+                    self.transition_wp = None;
+                }
+            } else {
+                self.transition_started_at = None;
+                self.transition_wp = None;
+            }
         }
         if self.last_power_poll.elapsed() >= Duration::from_secs(2) {
             self.on_battery = is_on_battery();
@@ -2895,17 +2921,17 @@ impl eframe::App for SlideshowApp {
                 self.render_gallery(ui, ctx);
             });
 
-        let repaint_interval = if self
+        let is_animating = self
             .daemon_state
             .as_ref()
             .map(|s| s.transitioning || s.queued_target.is_some())
-            .unwrap_or(false)
-        {
-            Duration::from_millis(50)
+            .unwrap_or(false);
+        if is_animating {
+            // Repaint at full native display VSync (120 Hz) while animating the transition bar
+            ctx.request_repaint();
         } else {
-            Duration::from_millis(250)
-        };
-        ctx.request_repaint_after(repaint_interval);
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
     }
 }
 
