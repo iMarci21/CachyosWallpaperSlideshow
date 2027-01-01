@@ -1121,6 +1121,13 @@ pub struct DaemonState {
     #[serde(default)]
     pub active_period: Option<TimePeriod>,
     pub transitioning: bool,
+    /// When rapid manual skips (`Next`/`Prev`/`SetWallpaper`) are coalesced or arrive mid-fade,
+    /// holds the final landing wallpaper immediately so the GUI can preview where we will land.
+    #[serde(default)]
+    pub queued_target: Option<PathBuf>,
+    /// Number of coalesced manual skips currently pending (shown as `+N` badge in the GUI).
+    #[serde(default)]
+    pub queued_skips: u32,
     pub backend_info: String,
     pub updated_unix_ms: u64,
 }

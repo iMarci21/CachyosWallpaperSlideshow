@@ -1039,16 +1039,20 @@ impl SlideshowApp {
 
         Self::card_frame().show(ui, |ui| {
             if let Some(state) = self.daemon_state.clone() {
-                // Ensure thumbnail for current wallpaper is loaded
-                if let Some(curr_path) = &state.current_wallpaper {
-                    if curr_path.is_file() {
-                        self.request_thumbnail(curr_path, ctx);
+                let is_skipping = state.queued_target.is_some();
+                let preview_path = state
+                    .queued_target
+                    .as_ref()
+                    .or(state.current_wallpaper.as_ref());
+
+                // Ensure thumbnail for the displayed/queued wallpaper is loaded immediately
+                if let Some(p) = preview_path {
+                    if p.is_file() {
+                        self.request_thumbnail(p, ctx);
                     }
                 }
 
-                let curr_name = state
-                    .current_wallpaper
-                    .as_ref()
+                let preview_name = preview_path
                     .and_then(|p| p.file_name())
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| "None".to_string());
@@ -1059,27 +1063,23 @@ impl SlideshowApp {
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| "None".to_string());
 
-                let curr_brightness = state
-                    .current_wallpaper
-                    .as_ref()
+                let preview_brightness = preview_path
                     .map(|p| self.config.wallpaper_brightness(p))
                     .unwrap_or(0);
 
-                // Top row: mini preview + title + up next
+                // Top row: mini preview + title + up next (live-updates to queued target on rapid clicks)
                 ui.horizontal(|ui| {
                     let thumb_sz = Vec2::new(76.0, 44.0);
                     let (t_rect, t_resp) = ui.allocate_exact_size(thumb_sz, Sense::click());
                     ui.painter()
                         .rect_filled(t_rect, CornerRadius::same(7), palette::INSET);
-                    if let Some(curr_path) = &state.current_wallpaper {
-                        if let Some(ThumbState::Ready { texture, .. }) =
-                            self.thumbnails.get(curr_path)
-                        {
+                    if let Some(p) = preview_path {
+                        if let Some(ThumbState::Ready { texture, .. }) = self.thumbnails.get(p) {
                             Self::paint_cover_thumbnail(
                                 ui,
                                 t_rect,
                                 texture,
-                                curr_brightness,
+                                preview_brightness,
                                 false,
                                 7,
                             );
@@ -1088,17 +1088,28 @@ impl SlideshowApp {
                     ui.painter().rect_stroke(
                         t_rect,
                         CornerRadius::same(7),
-                        Stroke::new(1.0_f32, palette::BORDER_STRONG),
+                        Stroke::new(
+                            if is_skipping { 1.6_f32 } else { 1.0_f32 },
+                            if is_skipping {
+                                palette::ACCENT
+                            } else {
+                                palette::BORDER_STRONG
+                            },
+                        ),
                         egui::StrokeKind::Inside,
                     );
                     if t_resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     if t_resp
-                        .on_hover_text("Inspect active wallpaper")
+                        .on_hover_text(if is_skipping {
+                            "Inspect landing wallpaper"
+                        } else {
+                            "Inspect active wallpaper"
+                        })
                         .clicked()
                     {
-                        if let Some(p) = &state.current_wallpaper {
+                        if let Some(p) = preview_path {
                             self.inspected_path = Some(p.clone());
                             self.inspector_dismissed = false;
                         }
@@ -1107,15 +1118,27 @@ impl SlideshowApp {
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
+                        let (eyebrow, eyebrow_col) = if is_skipping {
+                            let tag = if state.queued_skips > 1 {
+                                format!("LANDING ON  ·  +{}", state.queued_skips)
+                            } else {
+                                "SKIPPING TO".to_string()
+                            };
+                            (tag, palette::ACCENT_TEXT)
+                        } else if state.transitioning {
+                            ("TRANSITIONING".to_string(), palette::LIVE)
+                        } else {
+                            ("NOW PLAYING".to_string(), palette::TEXT_MUTED)
+                        };
                         ui.label(
-                            RichText::new("NOW PLAYING")
+                            RichText::new(eyebrow)
                                 .font(FontId::proportional(9.5))
                                 .strong()
-                                .color(palette::TEXT_MUTED),
+                                .color(eyebrow_col),
                         );
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&curr_name)
+                                RichText::new(&preview_name)
                                     .font(FontId::proportional(13.0))
                                     .strong()
                                     .color(palette::TEXT_PRIMARY),
@@ -1144,7 +1167,19 @@ impl SlideshowApp {
                     state.progress_fraction()
                 };
 
-                let (status_left, status_right, bar_col) = if state.transitioning {
+                let (status_left, status_right, bar_col) = if is_skipping {
+                    let right = if state.queued_skips > 1 {
+                        format!("{} skips merged", state.queued_skips)
+                    } else {
+                        String::new()
+                    };
+                    let left = if state.transitioning {
+                        "Fading · jumping next".to_string()
+                    } else {
+                        "Jumping directly...".to_string()
+                    };
+                    (left, right, palette::ACCENT)
+                } else if state.transitioning {
                     ("Transitioning...".to_string(), String::new(), palette::LIVE)
                 } else if state.paused {
                     ("Rotation paused".to_string(), String::new(), palette::AMBER)
@@ -1176,7 +1211,11 @@ impl SlideshowApp {
                     ui.label(
                         RichText::new(status_left)
                             .font(FontId::proportional(11.5))
-                            .color(palette::TEXT_SECONDARY),
+                            .color(if is_skipping {
+                                palette::ACCENT_TEXT
+                            } else {
+                                palette::TEXT_SECONDARY
+                            }),
                     );
                     if !status_right.is_empty() {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1189,7 +1228,12 @@ impl SlideshowApp {
                     }
                 });
                 ui.add_space(4.0);
-                Self::render_thin_progress(ui, prog, bar_col, state.transitioning);
+                Self::render_thin_progress(
+                    ui,
+                    prog,
+                    bar_col,
+                    state.transitioning || is_skipping,
+                );
 
                 ui.add_space(10.0);
 
@@ -1197,17 +1241,19 @@ impl SlideshowApp {
                 let avail = ui.available_width();
                 let gap = 6.0_f32;
                 let prev_w = 42.0_f32;
-                let pause_w = ((avail - prev_w - gap * 2.0) * 0.45).max(76.0);
-                let next_w = (avail - prev_w - pause_w - gap * 2.0).max(88.0);
+                let pause_w = ((avail - prev_w - gap * 2.0) * 0.42).max(74.0);
+                let next_w = (avail - prev_w - pause_w - gap * 2.0).max(96.0);
 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     if ui
                         .add_sized([prev_w, 32.0], egui::Button::new("⏮"))
-                        .on_hover_text("Previous wallpaper")
+                        .on_hover_text("Previous wallpaper (rapid clicks coalesce)")
                         .clicked()
                     {
                         let _ = send_ipc_command(&IpcCommand::Prev);
+                        self.last_state_poll = Instant::now() - Duration::from_secs(1);
+                        ctx.request_repaint();
                     }
 
                     let pause_lbl = if state.paused {
@@ -1222,20 +1268,33 @@ impl SlideshowApp {
                         let _ = send_ipc_command(&IpcCommand::TogglePause);
                         self.config.paused = !state.paused;
                         self.saved_config.paused = self.config.paused;
+                        self.last_state_poll = Instant::now() - Duration::from_secs(1);
+                        ctx.request_repaint();
                     }
 
+                    let next_label = if state.queued_skips > 0 {
+                        format!("Fade Next (+{}) ⏭", state.queued_skips)
+                    } else {
+                        "Fade Next ⏭".to_string()
+                    };
                     let next_btn = egui::Button::new(
-                        RichText::new("Fade Next ⏭")
+                        RichText::new(next_label)
                             .strong()
                             .color(Color32::WHITE),
                     )
                     .fill(palette::ACCENT)
                     .stroke(Stroke::new(1.0_f32, palette::ACCENT_TEXT));
-                    if ui.add_sized([next_w, 32.0], next_btn).clicked() {
+                    if ui
+                        .add_sized([next_w, 32.0], next_btn)
+                        .on_hover_text("Skip to next wallpaper (rapid clicks jump straight to the final target)")
+                        .clicked()
+                    {
                         if self.has_unsaved_changes() {
                             self.save_and_notify_daemon(false);
                         }
                         let _ = send_ipc_command(&IpcCommand::Next);
+                        self.last_state_poll = Instant::now() - Duration::from_secs(1);
+                        ctx.request_repaint();
                     }
                 });
             } else {
@@ -2076,6 +2135,15 @@ impl SlideshowApp {
             .daemon_state
             .as_ref()
             .and_then(|s| s.current_wallpaper.clone());
+        let queued_target_path = self
+            .daemon_state
+            .as_ref()
+            .and_then(|s| s.queued_target.clone());
+        let queued_skips = self
+            .daemon_state
+            .as_ref()
+            .map(|s| s.queued_skips)
+            .unwrap_or(0);
 
         // Auto-sync inspected item if previously unset or removed
         if !self.inspector_dismissed {
@@ -2183,12 +2251,16 @@ impl SlideshowApp {
                                 let item = &mut self.config.wallpapers[idx];
                                 let is_active =
                                     current_active_path.as_ref() == Some(&item.path);
+                                let is_queued_target =
+                                    queued_target_path.as_ref() == Some(&item.path);
                                 let is_inspected =
                                     self.inspected_path.as_ref() == Some(&item.path)
                                         && !self.inspector_dismissed;
                                 let file_exists = item.path.is_file();
 
-                                let border_col = if is_active {
+                                let border_col = if is_queued_target {
+                                    palette::ACCENT
+                                } else if is_active {
                                     palette::LIVE
                                 } else if is_inspected {
                                     palette::ACCENT
@@ -2197,7 +2269,7 @@ impl SlideshowApp {
                                 } else {
                                     palette::BORDER
                                 };
-                                let border_w = if is_active || is_inspected {
+                                let border_w = if is_active || is_queued_target || is_inspected {
                                     1.8_f32
                                 } else {
                                     1.0_f32
@@ -2351,6 +2423,22 @@ impl SlideshowApp {
                                                 *right_edge -= w + 5.0;
                                             };
 
+                                            if is_queued_target {
+                                                let q_lbl = if queued_skips > 1 {
+                                                    format!("TARGET +{queued_skips}")
+                                                } else {
+                                                    "TARGET".to_string()
+                                                };
+                                                paint_badge(
+                                                    ui,
+                                                    &mut pill_right,
+                                                    &q_lbl,
+                                                    Color32::from_rgba_unmultiplied(
+                                                        92, 108, 245, 240,
+                                                    ),
+                                                    Color32::WHITE,
+                                                );
+                                            }
                                             if is_active {
                                                 paint_badge(
                                                     ui,
@@ -2741,6 +2829,8 @@ impl SlideshowApp {
                 std::thread::sleep(Duration::from_millis(250));
             }
             let _ = send_ipc_command(&IpcCommand::SetWallpaper(target));
+            self.last_state_poll = Instant::now() - Duration::from_secs(1);
+            ctx.request_repaint();
         }
     }
 }
@@ -2750,7 +2840,18 @@ impl eframe::App for SlideshowApp {
         self.poll_thumbnails(ctx);
         self.handle_dropped_files(ctx);
 
-        if self.last_state_poll.elapsed() >= Duration::from_millis(250) {
+        let fast_poll = self
+            .daemon_state
+            .as_ref()
+            .map(|s| s.transitioning || s.queued_target.is_some())
+            .unwrap_or(false);
+        let poll_interval = if fast_poll {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(250)
+        };
+
+        if self.last_state_poll.elapsed() >= poll_interval {
             self.daemon_state = DaemonState::load();
             self.last_state_poll = Instant::now();
         }
@@ -2794,7 +2895,17 @@ impl eframe::App for SlideshowApp {
                 self.render_gallery(ui, ctx);
             });
 
-        ctx.request_repaint_after(Duration::from_millis(250));
+        let repaint_interval = if self
+            .daemon_state
+            .as_ref()
+            .map(|s| s.transitioning || s.queued_target.is_some())
+            .unwrap_or(false)
+        {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(250)
+        };
+        ctx.request_repaint_after(repaint_interval);
     }
 }
 

@@ -87,6 +87,14 @@ fn main() -> Result<()> {
                 if let Some(curr) = &state.current_wallpaper {
                     println!("Current Wallpaper: {}", curr.display());
                 }
+                if let Some(queued) = &state.queued_target {
+                    println!(
+                        "Queued Target: {} (+{} skip{})",
+                        queued.display(),
+                        state.queued_skips,
+                        if state.queued_skips == 1 { "" } else { "s" }
+                    );
+                }
                 if let Some(next) = &state.next_wallpaper {
                     println!("Next Wallpaper: {}", next.display());
                 }
@@ -540,5 +548,26 @@ mod tests {
         assert!(unrelated.exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_daemon_state_queued_fields_backward_compat() {
+        let legacy = r#"{
+            "pid": 123,
+            "running": true,
+            "paused": false,
+            "current_wallpaper": "/tmp/a.jpg",
+            "next_wallpaper": "/tmp/b.jpg",
+            "cycle_started_unix_ms": 0,
+            "cycle_duration_ms": 10000,
+            "active_rotation_count": 2,
+            "transitioning": false,
+            "backend_info": "test",
+            "updated_unix_ms": 0
+        }"#;
+        let parsed: DaemonState = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.queued_target, None);
+        assert_eq!(parsed.queued_skips, 0);
+        assert!(!parsed.battery_paused);
     }
 }
